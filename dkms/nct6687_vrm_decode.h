@@ -69,7 +69,8 @@ static long nct_vrm_linear11_milli(u16 raw)
 		if (exp > 0)
 			abs_m <<= exp;
 	} else {
-		abs_m >>= nct_vrm_clamp_exp(-exp);
+		/* exp is 5-bit two's complement (-16..-1); -exp is already 1..16. */
+		abs_m >>= -exp;
 	}
 	return neg ? -abs_m : abs_m;
 }

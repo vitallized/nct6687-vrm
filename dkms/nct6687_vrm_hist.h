@@ -87,12 +87,49 @@ static void nct_vrm_rail_apply(struct nct_vrm_rail* r,
 	r->hist_init = true;
 }
 
+/* Lite sample updates VOUT, IOUT, and POUT only. VIN, TEMP, IIN, and PIN keep
+ * both their cached values and their hist_init flags untouched so an
+ * uninitialized metric (e.g. a dropped first reading) cannot be seeded with 0.
+ */
+static void nct_vrm_rail_apply_lite(struct nct_vrm_rail* r,
+	const long sample[NCT_VRM_NMETRIC])
+{
+	bool iout_drop = nct_vrm_drops(NCT_VRM_IOUT, sample[NCT_VRM_IOUT]);
+	bool pout_drop = nct_vrm_drops(NCT_VRM_POUT, sample[NCT_VRM_POUT]);
+
+	r->val[NCT_VRM_VOUT] = sample[NCT_VRM_VOUT];
+	if (r->hist_init)
+		nct_vrm_hist_point(&r->min[NCT_VRM_VOUT], &r->max[NCT_VRM_VOUT],
+			sample[NCT_VRM_VOUT], false);
+	if (iout_drop) {
+		nct_vrm_note_unpublished(NCT_VRM_IOUT, sample[NCT_VRM_IOUT]);
+	} else {
+		r->val[NCT_VRM_IOUT] = sample[NCT_VRM_IOUT];
+		nct_vrm_hist_add(&r->min[NCT_VRM_IOUT], &r->max[NCT_VRM_IOUT],
+			&r->iout_hist_init, sample[NCT_VRM_IOUT], false);
+	}
+	if (pout_drop) {
+		nct_vrm_note_unpublished(NCT_VRM_POUT, sample[NCT_VRM_POUT]);
+	} else {
+		r->val[NCT_VRM_POUT] = sample[NCT_VRM_POUT];
+		nct_vrm_hist_add(&r->min[NCT_VRM_POUT], &r->max[NCT_VRM_POUT],
+			&r->pout_hist_init, sample[NCT_VRM_POUT], false);
+	}
+	r->valid = true;
+}
+
 /* PAGE 0 snapshot: VOUT VIN IOUT IIN POUT PIN. One line, millisi units. */
 static int nct_vrm_format_cpu_full(char* buf, const long* v)
 {
+#ifdef NCT_VRM_DECODE_HOST
 	return sprintf(buf, "%ld %ld %ld %ld %ld %ld\n",
 		v[NCT_VRM_VOUT], v[NCT_VRM_VIN], v[NCT_VRM_IOUT], v[NCT_VRM_IIN],
 		v[NCT_VRM_POUT], v[NCT_VRM_PIN]);
+#else
+	return sysfs_emit(buf, "%ld %ld %ld %ld %ld %ld\n",
+		v[NCT_VRM_VOUT], v[NCT_VRM_VIN], v[NCT_VRM_IOUT], v[NCT_VRM_IIN],
+		v[NCT_VRM_POUT], v[NCT_VRM_PIN]);
+#endif
 }
 
 /* Low/high stay stored, but sensors only sees them while the live value is valid. */

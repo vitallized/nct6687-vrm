@@ -211,12 +211,13 @@ static int nct_vrm_idle(struct nct6687_data* data)
 	if (nct_vrm_inb(data->addr + EC_SPACE_PAGE_REGISTER_OFFSET) == 0xff)
 		goto idle;
 	nct_vrm_outb(data->addr + EC_SPACE_PAGE_REGISTER_OFFSET, 0xff);
-	for (i = 0; i < 10; i++) {
+	for (i = 0; ; i++) {
 		if (nct_vrm_inb(data->addr + EC_SPACE_PAGE_REGISTER_OFFSET) == 0xff)
 			goto idle;
+		if (i == 9)
+			return -EBUSY;
 		nct_vrm_udelay(100);
 	}
-	return -EBUSY;
 idle:
 	nct_vrm_win.idle_known = true;
 	return 0;
@@ -235,6 +236,13 @@ static inline void nct_vrm_win_session(bool on, unsigned fast)
 	nct_vrm_win.ctrl_known = false;
 	nct_vrm_win.setup_known = 0;
 	nct_vrm_win.clean = false;
+	if (on) {
+		nct_vrm_win.last_proto = 0;
+		nct_vrm_win.last_cmd = 0;
+		nct_vrm_win.last_rc = 0;
+		nct_vrm_win.sts_read = false;
+		nct_vrm_win.last_sts = 0;
+	}
 }
 
 /* Idle check (skipped when this session left the window idle), then select. */
@@ -351,15 +359,47 @@ static int nct_vrm_prep_clear(struct nct6687_data* data)
  * shorten the refresh and doubled its CPU (3.4 to 6.8 ms a sample).
  */
 #define NCT_VRM_START_FIRST_US 4000
+#define NCT_VRM_START_BYTE_FIRST_US 2000
 #define NCT_VRM_START_GUARD_US 1000
 #define NCT_VRM_START_MIN_SAMPLE_US 2000
+#define NCT_VRM_START_MAX_FIRST_US 8000
+#define NCT_VRM_START_TRIM_US 100
+#define NCT_VRM_START_BUMP_US 400
 #define NCT_VRM_START_BUDGET_US 100000
 #define NCT_VRM_POLL_MIN_US 800
 #define NCT_VRM_POLL_MAX_US 1000
 #define NCT_VRM_START_TRIES 110
 
-/* 0 until a word clears. Then the fastest START-clear time, in µs. */
-static unsigned nct_vrm_start_min_us;
+/* Learned first-sleep for read_word (0 = default NCT_VRM_START_FIRST_US).
+ * Kept separate from byte ops (fewer SMBus bits) so boot-time PAGE/VOUT_MODE
+ * reads cannot ratchet read_word down to 1 ms and add 3-4 polls per word.
+ */
+static unsigned nct_vrm_start_first_us;
+
+static unsigned nct_vrm_start_first_next(unsigned cur_us, unsigned tries,
+	unsigned elapsed_us)
+{
+	unsigned next = cur_us ? cur_us : NCT_VRM_START_FIRST_US;
+
+	if (tries == 0) {
+		if (next > NCT_VRM_START_GUARD_US + NCT_VRM_START_TRIM_US)
+			next -= NCT_VRM_START_TRIM_US;
+		else
+			next = NCT_VRM_START_GUARD_US;
+	} else if (tries >= 2 && elapsed_us >= NCT_VRM_START_MIN_SAMPLE_US) {
+		unsigned cap = elapsed_us > NCT_VRM_START_GUARD_US ?
+			elapsed_us - NCT_VRM_START_GUARD_US : NCT_VRM_START_GUARD_US;
+
+		if (cap > NCT_VRM_START_MAX_FIRST_US)
+			cap = NCT_VRM_START_MAX_FIRST_US;
+		if (next < cap) {
+			next += NCT_VRM_START_BUMP_US;
+			if (next > cap)
+				next = cap;
+		}
+	}
+	return next;
+}
 
 static u64 nct_vrm_wait_now_ns(void)
 {
@@ -377,17 +417,18 @@ static u64 nct_vrm_wait_now_ns(void)
 
 static int nct_vrm_wait_start_clear(struct nct6687_data* data)
 {
+	bool is_word = nct_vrm_win.last_proto == NCT_VRM_PROTO_RW;
 	unsigned i, initial, elapsed_us;
 	u8 ctrl;
 	u64 t0, now;
 
-	initial = NCT_VRM_START_FIRST_US;
-	if (nct_vrm_start_min_us > NCT_VRM_START_GUARD_US)
-		initial = nct_vrm_start_min_us - NCT_VRM_START_GUARD_US;
+	initial = is_word
+		? (nct_vrm_start_first_us ? nct_vrm_start_first_us : NCT_VRM_START_FIRST_US)
+		: NCT_VRM_START_BYTE_FIRST_US;
 	if (initial < NCT_VRM_START_GUARD_US)
 		initial = NCT_VRM_START_GUARD_US;
-	if (initial > 8000)
-		initial = 8000;
+	if (initial > NCT_VRM_START_MAX_FIRST_US)
+		initial = NCT_VRM_START_MAX_FIRST_US;
 
 	t0 = nct_vrm_wait_now_ns();
 	nct_vrm_usleep_range(initial - 200, initial);
@@ -397,9 +438,9 @@ static int nct_vrm_wait_start_clear(struct nct6687_data* data)
 		now = nct_vrm_wait_now_ns();
 		elapsed_us = (t0 && now > t0) ? (unsigned)((now - t0) / 1000ULL) : 0;
 		if (!(ctrl & NCT_VRM_SMB_START)) {
-			if (elapsed_us >= NCT_VRM_START_MIN_SAMPLE_US &&
-				(!nct_vrm_start_min_us || elapsed_us < nct_vrm_start_min_us))
-				nct_vrm_start_min_us = elapsed_us;
+			if (is_word && elapsed_us >= NCT_VRM_START_GUARD_US)
+				nct_vrm_start_first_us = nct_vrm_start_first_next(
+					nct_vrm_start_first_us, i, elapsed_us);
 			return 0;
 		}
 		if (elapsed_us >= NCT_VRM_START_BUDGET_US)
@@ -412,11 +453,14 @@ static int nct_vrm_wait_start_clear(struct nct6687_data* data)
 /* 0 or -EBUSY (idle). Callers must not assume success. */
 static int nct_vrm_recover(struct nct6687_data* data)
 {
-	int rc = nct_vrm_prep_clear(data);
+	int rc;
 
-	if (rc)
-		return rc;
-	return nct_vrm_esio_write(data, 0x60, 0x00);
+	nct_vrm_busy_enter();
+	rc = nct_vrm_prep_clear(data);
+	if (!rc)
+		rc = nct_vrm_esio_write(data, 0x60, 0x00);
+	nct_vrm_busy_leave();
+	return rc;
 }
 
 /* Clear, program proto/addr/cmd (and the payload byte when has_value), EN,
@@ -427,6 +471,7 @@ static int nct_vrm_arm_start(struct nct6687_data* data, u8 proto, u8 addr, u8 cm
 {
 	int rc;
 
+	nct_vrm_busy_enter();
 	nct_vrm_win.last_proto = proto;
 	nct_vrm_win.last_cmd = cmd;
 	nct_vrm_win.last_rc = 0;
@@ -444,6 +489,7 @@ static int nct_vrm_arm_start(struct nct6687_data* data, u8 proto, u8 addr, u8 cm
 	}
 	if (!rc)
 		rc = nct_vrm_esio_write(data, 0x60, NCT_VRM_SMB_EN | NCT_VRM_SMB_START);
+	nct_vrm_busy_leave();
 	return rc ? -EIO : 0;
 }
 
@@ -456,6 +502,7 @@ static int nct_vrm_fetch(struct nct6687_data* data, u8* payload, unsigned n)
 	unsigned i;
 	int rc;
 
+	nct_vrm_busy_enter();
 	rc = nct_vrm_esio_read(data, 4, 0x03, &sts);
 	if (!rc) {
 		nct_vrm_win.sts_read = true;
@@ -465,26 +512,30 @@ static int nct_vrm_fetch(struct nct6687_data* data, u8* payload, unsigned n)
 	for (i = 0; !rc && i < n; i++)
 		rc = nct_vrm_esio_read(data, 4, 0xb0 + i, &payload[i]);
 	nct_vrm_win.clean = !rc;
+	nct_vrm_busy_leave();
 	return rc ? -EIO : 0;
 }
 
 static int nct_vrm_write_byte(struct nct6687_data* data, u8 addr, u8 cmd, u8 value)
 {
+	int rc;
+
 	if (nct_vrm_arm_start(data, NCT_VRM_PROTO_WBR, addr, cmd, true, value))
 		return nct_vrm_win.last_rc = -EIO;
-	if (nct_vrm_wait_start_clear(data))
-		return nct_vrm_win.last_rc = -ETIMEDOUT;
+	if ((rc = nct_vrm_wait_start_clear(data)))
+		return nct_vrm_win.last_rc = rc;
 	return nct_vrm_win.last_rc = nct_vrm_fetch(data, NULL, 0);
 }
 
 static int nct_vrm_read_byte(struct nct6687_data* data, u8 addr, u8 cmd, u8* out)
 {
 	u8 b[1];
+	int rc;
 
 	if (nct_vrm_arm_start(data, NCT_VRM_PROTO_RB, addr, cmd, false, 0))
 		return nct_vrm_win.last_rc = -EIO;
-	if (nct_vrm_wait_start_clear(data))
-		return nct_vrm_win.last_rc = -ETIMEDOUT;
+	if ((rc = nct_vrm_wait_start_clear(data)))
+		return nct_vrm_win.last_rc = rc;
 	if (nct_vrm_fetch(data, b, 1))
 		return nct_vrm_win.last_rc = -EIO;
 	*out = b[0];
@@ -494,11 +545,12 @@ static int nct_vrm_read_byte(struct nct6687_data* data, u8 addr, u8 cmd, u8* out
 static int nct_vrm_read_word(struct nct6687_data* data, u8 addr, u8 cmd, u16* out)
 {
 	u8 b[2];
+	int rc;
 
 	if (nct_vrm_arm_start(data, NCT_VRM_PROTO_RW, addr, cmd, false, 0))
 		return nct_vrm_win.last_rc = -EIO;
-	if (nct_vrm_wait_start_clear(data))
-		return nct_vrm_win.last_rc = -ETIMEDOUT;
+	if ((rc = nct_vrm_wait_start_clear(data)))
+		return nct_vrm_win.last_rc = rc;
 	if (nct_vrm_fetch(data, b, 2))
 		return nct_vrm_win.last_rc = -EIO;
 	*out = b[0] | (b[1] << 8);

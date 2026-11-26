@@ -39,6 +39,7 @@ enum nct_vrm_prefetch_act {
 
 struct nct_vrm_prefetch {
 	unsigned long interval_ms;
+	unsigned long cand_interval_ms; /* candidate new interval after a >30% pace change */
 	unsigned long duration_ms;
 	unsigned long last_burst_ms;
 	unsigned long burst_seen_ms;
@@ -141,6 +142,17 @@ static unsigned long nct_vrm_prefetch_chain_ms(const struct nct_vrm_prefetch* st
 	return st->interval_ms - dur_ms;
 }
 
+static bool nct_vrm_prefetch_near(unsigned long gap, unsigned long ref)
+{
+	unsigned long diff;
+
+	if (!ref)
+		return false;
+	diff = gap > ref ? gap - ref : ref - gap;
+	return (unsigned long long)diff * 100ULL <=
+		(unsigned long long)ref * NCT_VRM_PREFETCH_JITTER_PCT;
+}
+
 /* sample_age_ms is the age of the published sample, or a huge value when
  * nothing has been published. floor_ms is the 20 ms demand floor.
  */
@@ -148,7 +160,7 @@ static struct nct_vrm_prefetch_plan nct_vrm_prefetch_note(struct nct_vrm_prefetc
 	unsigned long now_ms, unsigned long sample_age_ms, unsigned long floor_ms)
 {
 	struct nct_vrm_prefetch_plan plan = { NCT_VRM_PREFETCH_NOW, 0 };
-	unsigned long gap, diff, delay;
+	unsigned long gap, delay;
 
 	if (st->burst_open && now_ms >= st->burst_seen_ms &&
 		now_ms - st->burst_seen_ms < nct_vrm_prefetch_window_ms(st))
@@ -175,16 +187,27 @@ static struct nct_vrm_prefetch_plan nct_vrm_prefetch_note(struct nct_vrm_prefetc
 
 	if (st->have_burst && now_ms > st->last_burst_ms) {
 		gap = now_ms - st->last_burst_ms;
-		diff = 0;
-		if (st->have_gap && st->interval_ms)
-			diff = gap > st->interval_ms ? gap - st->interval_ms : st->interval_ms - gap;
 		if (!st->have_gap) {
 			st->interval_ms = gap;
+			st->cand_interval_ms = 0;
 			st->have_gap = true;
 			st->stable = 0;
-		} else if (!st->interval_ms || diff * 100 > st->interval_ms * NCT_VRM_PREFETCH_JITTER_PCT) {
-			st->stable = 0;
+		} else if (!nct_vrm_prefetch_near(gap, st->interval_ms)) {
+			/* Keep interval_ms across a lone outlier, but if two
+			 * consecutive gaps agree on a new pace, adopt it so
+			 * switching poll rates can re-lock instead of staying
+			 * in fallback forever.
+			 */
+			if (st->cand_interval_ms && nct_vrm_prefetch_near(gap, st->cand_interval_ms)) {
+				st->interval_ms = (st->cand_interval_ms + gap) / 2;
+				st->cand_interval_ms = 0;
+				st->stable = 1;
+			} else {
+				st->cand_interval_ms = gap;
+				st->stable = 0;
+			}
 		} else {
+			st->cand_interval_ms = 0;
 			st->interval_ms = (st->interval_ms * 3 + gap) / 4;
 			if (st->stable < 8)
 				st->stable++;

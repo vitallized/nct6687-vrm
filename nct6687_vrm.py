@@ -153,21 +153,25 @@ def _port_bin(root: Path | None = None) -> Path:
     return out
 
 
-def _sample_from_port_text(
-    text: str,
-    *,
-    base: int,
-    addr: int,
-    page: int,
-    vout_exp: int,
-) -> VrmSample:
-    """Build a sample from nct6687_vrm_port stdout. No /dev/port."""
+def _parse_port_text(text: str) -> dict[str, int]:
     vals: dict[str, int] = {}
     for line in text.splitlines():
         key, sep, raw = line.partition("=")
         if sep != "=" or key == "":
             continue
         vals[key] = int(raw, 10)
+    return vals
+
+
+def _sample_from_port_vals(
+    vals: dict[str, int],
+    *,
+    base: int,
+    addr: int,
+    page: int,
+    vout_exp: int,
+) -> VrmSample:
+    """Build a sample from parsed nct6687_vrm_port key=value lines."""
     vout_mv = vals["vout_mv"]
     vin_mv = vals["vin_mv"]
     iout_ma = vals["iout_ma"]
@@ -207,6 +211,24 @@ def _sample_from_port_text(
         temp_mc=temp_mc,
         capability=vals.get("capability"),
         status=vals.get("status"),
+    )
+
+
+def _sample_from_port_text(
+    text: str,
+    *,
+    base: int,
+    addr: int,
+    page: int,
+    vout_exp: int,
+) -> VrmSample:
+    """Build a sample from nct6687_vrm_port stdout. No /dev/port."""
+    return _sample_from_port_vals(
+        _parse_port_text(text),
+        base=base,
+        addr=addr,
+        page=page,
+        vout_exp=vout_exp,
     )
 
 
@@ -258,10 +280,11 @@ def _sample_port(
     debug: bool,
     temps: bool,
     force: bool = False,
+    port_bin: Path | None = None,
 ) -> tuple[VrmSample, dict[str, int]]:
     """One PAGE sample through the C mailbox on /dev/port."""
     cmd = [
-        str(_port_bin()),
+        str(port_bin if port_bin is not None else _port_bin()),
         "--base",
         hex(base),
         "--addr",
@@ -283,14 +306,10 @@ def _sample_port(
     if proc.returncode != 0:
         err = proc.stderr.strip() or "PAGE sample failed"
         raise RuntimeError(err)
-    vals: dict[str, int] = {}
-    for line in proc.stdout.splitlines():
-        key, sep, raw = line.partition("=")
-        if sep == "=" and key:
-            vals[key] = int(raw, 10)
+    vals = _parse_port_text(proc.stdout)
     return (
-        _sample_from_port_text(
-            proc.stdout,
+        _sample_from_port_vals(
+            vals,
             base=base,
             addr=addr,
             page=page,
@@ -358,6 +377,7 @@ def main() -> int:
     base = args.base if args.base is not None else discover_base()
     pages = [args.page] if args.page is not None else [0, 1]
     vout_exp = max(-16, min(15, args.vout_exp))
+    port_bin = _port_bin()
 
     had_page_error = False
     try:
@@ -375,6 +395,7 @@ def main() -> int:
                         debug=args.raw,
                         temps=args.temps,
                         force=args.force,
+                        port_bin=port_bin,
                     )
                     samples.append(sample)
                     probes.append(vals)

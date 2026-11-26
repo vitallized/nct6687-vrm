@@ -179,5 +179,25 @@ int main(void)
 		}
 		printf("poll_late=%d\n", late);
 	}
+
+	/* Pace change: locked at 1000 ms, then switched to steady 250 ms.
+	 * First 250 ms gap is a fallback miss (interval stays 1000), second
+	 * consecutive 250 ms gap adopts 250 ms, third enters prefetch.
+	 */
+	{
+		struct nct_vrm_prefetch sw = { 0 };
+
+		nct_vrm_prefetch_note(&sw, 0, ~0UL, 20);
+		nct_vrm_prefetch_note(&sw, 1000, 900, 20);
+		nct_vrm_prefetch_note(&sw, 2000, 40, 20);
+		plan = nct_vrm_prefetch_note(&sw, 2250, 40, 20);
+		show("pace_miss", plan);
+		printf("pace_miss_interval=%lu\n", sw.interval_ms);
+		plan = nct_vrm_prefetch_note(&sw, 2500, 200, 20);
+		show("pace_adopt", plan);
+		printf("pace_adopt_interval=%lu\n", sw.interval_ms);
+		plan = nct_vrm_prefetch_note(&sw, 2750, 40, 20);
+		show("pace_lock", plan);
+	}
 	return 0;
 }

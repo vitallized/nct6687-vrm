@@ -19,21 +19,29 @@
 
 #ifndef NCT_VRM_PORT_TEST
 static int port_fd = -1;
+static int port_io_err;
 
 void nct_vrm_host_outb(u16 port, u8 val)
 {
 	unsigned char b = val;
 
-	if (port_fd < 0 || lseek(port_fd, port, SEEK_SET) < 0 || write(port_fd, &b, 1) != 1)
-		perror("outb");
+	if (port_fd < 0 || pwrite(port_fd, &b, 1, (off_t)port) != 1) {
+		if (!port_io_err)
+			perror("outb");
+		port_io_err = 1;
+	}
 }
 
 u8 nct_vrm_host_inb(u16 port)
 {
 	unsigned char b = 0;
 
-	if (port_fd < 0 || lseek(port_fd, port, SEEK_SET) < 0 || read(port_fd, &b, 1) != 1)
+	if (port_fd < 0 || pread(port_fd, &b, 1, (off_t)port) != 1) {
+		if (!port_io_err)
+			perror("inb");
+		port_io_err = 1;
 		return 0;
+	}
 	return b;
 }
 
@@ -47,6 +55,37 @@ void nct_vrm_host_usleep_range(unsigned min_us, unsigned max_us)
 {
 	(void)max_us;
 	usleep(min_us ? min_us : 1);
+}
+
+static int parse_ulong_arg(const char* s, unsigned long min_v, unsigned long max_v,
+	unsigned* out)
+{
+	char* end = NULL;
+	unsigned long v;
+
+	if (!s || *s == '\0')
+		return -1;
+	errno = 0;
+	v = strtoul(s, &end, 0);
+	if (errno || end == s || *end != '\0' || v < min_v || v > max_v)
+		return -1;
+	*out = (unsigned)v;
+	return 0;
+}
+
+static int parse_int_arg(const char* s, long min_v, long max_v, int* out)
+{
+	char* end = NULL;
+	long v;
+
+	if (!s || *s == '\0')
+		return -1;
+	errno = 0;
+	v = strtol(s, &end, 0);
+	if (errno || end == s || *end != '\0' || v < min_v || v > max_v)
+		return -1;
+	*out = (int)v;
+	return 0;
 }
 #endif
 
@@ -206,23 +245,34 @@ int main(int argc, char** argv)
 			usage();
 			return 2;
 		} else if (!strcmp(argv[i], "--base")) {
-			base = (unsigned)strtoul(argv[++i], NULL, 0);
+			if (parse_ulong_arg(argv[++i], 0x100, 0xfff8, &base)) {
+				usage();
+				return 2;
+			}
 		} else if (!strcmp(argv[i], "--addr")) {
-			addr = (unsigned)strtoul(argv[++i], NULL, 0);
+			if (parse_ulong_arg(argv[++i], 0, 0xff, &addr)) {
+				usage();
+				return 2;
+			}
 		} else if (!strcmp(argv[i], "--port")) {
-			port_mux = (unsigned)strtoul(argv[++i], NULL, 0);
+			if (parse_ulong_arg(argv[++i], 0, 1, &port_mux)) {
+				usage();
+				return 2;
+			}
 		} else if (!strcmp(argv[i], "--page")) {
-			page = (unsigned)strtoul(argv[++i], NULL, 0);
+			if (parse_ulong_arg(argv[++i], 0, 1, &page)) {
+				usage();
+				return 2;
+			}
 		} else if (!strcmp(argv[i], "--vout-exp")) {
-			vout_exp = (int)strtol(argv[++i], NULL, 0);
+			if (parse_int_arg(argv[++i], -64, 64, &vout_exp)) {
+				usage();
+				return 2;
+			}
 		} else {
 			usage();
 			return 2;
 		}
-	}
-	if (page > 1 || port_mux > 1) {
-		usage();
-		return 2;
 	}
 	if (nct_vrm_port_refuse(access("/sys/module/nct6687", F_OK) == 0, force)) {
 		fprintf(stderr, "Refusing: nct6687.ko is loaded (shares eSIO base+4..+6)\n");
@@ -232,6 +282,7 @@ int main(int argc, char** argv)
 	memset(&data, 0, sizeof(data));
 	data.addr = base;
 	data.vrm_smbus_page = -1;
+	port_io_err = 0;
 	port_fd = open("/dev/port", O_RDWR | O_SYNC);
 	if (port_fd < 0) {
 		perror("/dev/port");
@@ -241,11 +292,8 @@ int main(int argc, char** argv)
 	rc = mux_sample(&data, (u8)addr, port_mux, (u8)page, vout_exp, debug, temps,
 		sample, raw, &vout_mode, &cap, &status, &temp2_ok, &temp2_raw, &temp3_ok,
 		&temp3_raw);
-	/* Same as the kernel: recover only after a failed window. A good one
-	 * already wrote 0x60=0 and restored the mux.
-	 */
-	if (rc)
-		nct_vrm_recover(&data);
+	if (!rc && port_io_err)
+		rc = -EIO;
 	close(port_fd);
 	port_fd = -1;
 	if (rc) {

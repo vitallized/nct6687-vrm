@@ -201,7 +201,16 @@
         32769
       ],
       "expect": 0,
-      "note": "LINEAR11 0x8001 N=-16, Y=1: right-shift uses clamp(16)=15, so 1000>>15 = 0"
+      "note": "LINEAR11 0x8001 N=-16, Y=1: 1000>>16 = 0"
+    },
+    {
+      "name": "linear11_n_neg16_max_mant",
+      "fn": "linear11_milli",
+      "args": [
+        33791
+      ],
+      "expect": 15,
+      "note": "LINEAR11 0x83FF N=-16, Y=1023: (1023*1000)>>16 = 15 (clamping -exp to 15 gave 31)"
     }
   ]
 }

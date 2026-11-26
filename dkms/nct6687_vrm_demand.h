@@ -156,9 +156,9 @@ static void nct_vrm_note_fail(struct nct6687_data* data, const char* stage)
 }
 
 /* Failed window: invalidate, stamp, count, recover. Not a bad restore. */
-static int nct_vrm_demand_fail(struct nct6687_data* data)
+static int nct_vrm_demand_fail_stage(struct nct6687_data* data, const char* stage)
 {
-	nct_vrm_note_fail(data, "sample");
+	nct_vrm_note_fail(data, stage);
 	if (nct_vrm_win.fast & NCT_VRM_FAST_SHORTCUTS) {
 		nct_vrm_warn_shortcuts(nct_vrm_win.fast & NCT_VRM_FAST_SHORTCUTS);
 		nct_vrm_win.shortcuts_dead = true;
@@ -175,6 +175,11 @@ static int nct_vrm_demand_fail(struct nct6687_data* data)
 	return -EIO;
 }
 
+static int nct_vrm_demand_fail(struct nct6687_data* data)
+{
+	return nct_vrm_demand_fail_stage(data, "sample");
+}
+
 static int nct_vrm_demand_body(struct nct6687_data* data, void* vctx)
 {
 	struct nct_vrm_demand_job* job = vctx;
@@ -182,14 +187,11 @@ static int nct_vrm_demand_body(struct nct6687_data* data, void* vctx)
 	struct nct_vrm_rail* gt = &data->vrm_rail[1];
 
 	if (job->lite) {
-		/* The other words keep the last full sample's values, so the hist
-		 * sees nothing new for them.
-		 */
-		memcpy(job->sample, cpu->val, sizeof(job->sample));
+		/* The other words keep the last full sample's values and hist flags. */
 		if (nct_vrm_sample_page_words(data, job->addr, 0, job->vout_exp, job->sample,
 				NULL, true))
 			return -EIO;
-		nct_vrm_rail_apply(cpu, job->sample);
+		nct_vrm_rail_apply_lite(cpu, job->sample);
 		data->vrm_last_updated = nct_vrm_now();
 		return 0;
 	}
@@ -241,9 +243,19 @@ static int nct_vrm_demand_body(struct nct6687_data* data, void* vctx)
 	return 0;
 }
 
-/* now/hz/floor are jiffies. floor is the 20 ms demand floor from the caller. */
-static void nct_vrm_demand_session(struct nct6687_data* data, unsigned long hz,
-	unsigned long floor, u8 addr, int vout_exp, bool sample_gt, bool force_floor)
+enum nct_vrm_sample_res {
+	NCT_VRM_SAMPLE_NONE = 0,
+	NCT_VRM_SAMPLE_LITE,
+	NCT_VRM_SAMPLE_FULL,
+};
+
+/* now/hz/floor are jiffies. floor is the 20 ms demand floor from the caller.
+ * Returns LITE/FULL only when a sample actually ran and completed cleanly
+ * (including mux restore); NONE when skipped or failed.
+ */
+static enum nct_vrm_sample_res nct_vrm_demand_session(struct nct6687_data* data,
+	unsigned long hz, unsigned long floor, u8 addr, int vout_exp, bool sample_gt,
+	bool force_floor)
 {
 	struct nct_vrm_rail* cpu = &data->vrm_rail[0];
 	struct nct_vrm_rail* gt = &data->vrm_rail[1];
@@ -253,7 +265,7 @@ static void nct_vrm_demand_session(struct nct6687_data* data, unsigned long hz,
 	enum nct_vrm_mux_phase phase;
 
 	if (!data->vrm_enabled)
-		return;
+		return NCT_VRM_SAMPLE_NONE;
 
 	demanded = nct_vrm_claim_demand(data);
 
@@ -268,7 +280,7 @@ static void nct_vrm_demand_session(struct nct6687_data* data, unsigned long hz,
 
 	if (!nct_vrm_should_sample(cpu->valid, demanded, last_read_set, gap, age,
 			hz, floor, data->vrm_fail_count, force_floor))
-		return;
+		return NCT_VRM_SAMPLE_NONE;
 
 	job.addr = addr;
 	job.vout_exp = vout_exp;
@@ -303,13 +315,16 @@ static void nct_vrm_demand_session(struct nct6687_data* data, unsigned long hz,
 		data->vrm_fail_count++;
 		break;
 	case NCT_VRM_MUX_SAVE:
-		nct_vrm_demand_fail(data);
+		nct_vrm_demand_fail_stage(data, "mux save");
 		break;
 	case NCT_VRM_MUX_ARM:
 	case NCT_VRM_MUX_BODY:
 		break;
 	}
 	nct_vrm_ec_unlock(data);
+	if (phase != NCT_VRM_MUX_OK)
+		return NCT_VRM_SAMPLE_NONE;
+	return job.lite ? NCT_VRM_SAMPLE_LITE : NCT_VRM_SAMPLE_FULL;
 }
 
 #endif

@@ -86,6 +86,15 @@ def test_port_tool_compiles(tmp_path: Path) -> None:
             str(src),
         ]
     )
+    for bad in (
+        ["--base", "not-hex"],
+        ["--base", "0x10"],
+        ["--addr", "0x1ff"],
+        ["--port", "2"],
+        ["--page", "2"],
+    ):
+        proc = subprocess.run([str(out), *bad], capture_output=True, text=True, check=False)
+        assert proc.returncode == 2, (bad, proc.returncode, proc.stderr)
 
 
 def test_port_text_json_emits_millisi() -> None:

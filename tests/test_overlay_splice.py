@@ -1,7 +1,7 @@
-"""The committed splice patch against frozen stock nct6687d r263.
+"""The committed splice patch against frozen stock nct6687d r265.
 
-tests/fixtures/nct6687_r263.c is the packaged nct6687.c from
-nct6687d-dkms-git r263.49ac9bc-1 (sha256 matches the alpm mtree),
+tests/fixtures/nct6687_r265.c is the packaged nct6687.c from
+nct6687d-dkms-git r265.6c63992-1 (sha256 matches the alpm mtree),
 GPL-2.0-or-later per its SPDX header. Test input only; never built or shipped.
 """
 
@@ -13,12 +13,12 @@ import pytest
 
 import nct6687_vrm_overlay_splice as splice
 
-STOCK_R263 = Path(__file__).resolve().parent / "fixtures" / "nct6687_r263.c"
+STOCK_R265 = Path(__file__).resolve().parent / "fixtures" / "nct6687_r265.c"
 
 
 @pytest.fixture(scope="module")
 def stock() -> str:
-    return STOCK_R263.read_text()
+    return STOCK_R265.read_text()
 
 
 @pytest.fixture(scope="module")
@@ -31,7 +31,7 @@ def _func(text: str, signature: str) -> str:
     return text[start : text.index("\n}\n", start)]
 
 
-def test_applies_to_stock_r263(stock: str, spliced: str) -> None:
+def test_applies_to_stock_r265(stock: str, spliced: str) -> None:
     assert not splice.is_spliced(stock)
     assert splice.is_spliced(spliced)
     assert '#include "nct6687_vrm.inc.c"' in spliced
@@ -84,10 +84,14 @@ def test_probe_registers_vrm_group(spliced: str) -> None:
     assert "data->extra_groups[1] = &nct6687_vrm_group;" in probe
     assert "&nct6687_chip_info, data->extra_groups);" in probe
     assert "nct6687_fan_watchdog_groups);" not in probe
+    susp = _func(spliced, "static int nct6687_suspend(struct device *dev)")
+    res = _func(spliced, "static int nct6687_resume(struct device *dev)")
+    assert "nct_vrm_suspend(data);" in susp
+    assert "nct_vrm_resume(data);" in res
 
 
 def test_ioregion_unchanged_on_offset4(stock: str, spliced: str) -> None:
-    """r263 claims BAR+4..+7 already; the splice must not widen it."""
+    """r265 claims BAR+4..+7 already; the splice must not widen it."""
     assert "#define IOREGION_OFFSET 4" in stock
     assert "#define IOREGION_LENGTH 4" in spliced
 
@@ -115,8 +119,8 @@ def test_drifted_anchor_rejects(stock: str) -> None:
 def test_outer_context_drift_rejects_without_fuzz(stock: str) -> None:
     """Fuzz 1 would drop this outermost context line and apply anyway."""
     lines = stock.splitlines(keepends=True)
-    assert lines[669] == "\tenum kinds kind;\n"
-    lines[669] = "\tenum kinds kind; /* drifted */\n"
+    assert lines[600] == "\tenum kinds kind;\n"
+    lines[600] = "\tenum kinds kind; /* drifted */\n"
     with pytest.raises(SystemExit, match="rejected"):
         splice.apply("".join(lines))
 

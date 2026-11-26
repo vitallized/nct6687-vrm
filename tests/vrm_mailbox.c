@@ -631,8 +631,17 @@ int main(int argc, char** argv)
 		dump_vrm_cache(&data);
 		return rc ? 1 : 0;
 	}
+	if (!strcmp(fn, "start_first_next") && argc - i == 3) {
+		unsigned cur = (unsigned)strtoul(argv[i], NULL, 0);
+		unsigned tries = (unsigned)strtoul(argv[i + 1], NULL, 0);
+		unsigned elapsed = (unsigned)strtoul(argv[i + 2], NULL, 0);
+
+		printf("%u\n", nct_vrm_start_first_next(cur, tries, elapsed));
+		return 0;
+	}
 	if (!strcmp(fn, "demand") && argc - i == 1) {
 		int before;
+		enum nct_vrm_sample_res res;
 
 		if (parse_u8(argv[i], &a)) {
 			usage();
@@ -647,17 +656,18 @@ int main(int argc, char** argv)
 		data.vrm_rail[0].valid = cpu_valid;
 		pmbus_dev = 1;
 		before = nlog;
-		nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt,
+		res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt,
 			force_floor);
 		if (have_then) {
 			demand_now = then_now;
 			data.vrm_last_read = then_last_read;
 			data.vrm_demand = true;
 			data.vrm_demand_full = then_full;
-			nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt,
+			res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt,
 				force_floor);
 		}
 		printf("io=%d\n", nlog > before);
+		printf("sampled=%d\n", (int)res);
 		printf("fail=%u\n", data.vrm_fail_count);
 		printf("gt_fails=%u\n", data.vrm_gt_fails);
 		printf("cpu_valid=%d\n", data.vrm_rail[0].valid ? 1 : 0);

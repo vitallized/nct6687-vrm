@@ -294,6 +294,27 @@ int main(int argc, char** argv)
 			printf("%s\n", *name);
 		return 0;
 	}
+	if (argc == 2 && !strcmp(argv[1], "rail_lite_uninit")) {
+		struct nct_vrm_rail r;
+		long full[NCT_VRM_NMETRIC] = { 1250, 12100, 15000, 20000000L, 250000, -100, -1000000L };
+		long lite[NCT_VRM_NMETRIC] = { 0 };
+
+		nct_vrm_neg_notes = 0;
+		memset(&r, 0, sizeof(r));
+		nct_vrm_rail_apply(&r, full);
+		lite[NCT_VRM_VOUT] = 1280;
+		lite[NCT_VRM_IOUT] = 18000;
+		lite[NCT_VRM_POUT] = 24000000L;
+		nct_vrm_rail_apply_lite(&r, lite);
+		printf("vout %ld %ld %ld\n", r.val[NCT_VRM_VOUT], r.min[NCT_VRM_VOUT], r.max[NCT_VRM_VOUT]);
+		printf("iout %ld %ld %ld\n", r.val[NCT_VRM_IOUT], r.min[NCT_VRM_IOUT], r.max[NCT_VRM_IOUT]);
+		printf("pout %ld %ld %ld\n", r.val[NCT_VRM_POUT], r.min[NCT_VRM_POUT], r.max[NCT_VRM_POUT]);
+		printf("vin %ld %d\n", r.val[NCT_VRM_VIN], nct_vrm_rail_hist_ready(&r, NCT_VRM_VIN) ? 1 : 0);
+		printf("temp %ld %d\n", r.val[NCT_VRM_TEMP], nct_vrm_rail_hist_ready(&r, NCT_VRM_TEMP) ? 1 : 0);
+		printf("iin %ld %d\n", r.val[NCT_VRM_IIN], nct_vrm_rail_hist_ready(&r, NCT_VRM_IIN) ? 1 : 0);
+		printf("pin %ld %d\n", r.val[NCT_VRM_PIN], nct_vrm_rail_hist_ready(&r, NCT_VRM_PIN) ? 1 : 0);
+		return 0;
+	}
 	if (argc == 2 && !strcmp(argv[1], "eff_converge")) {
 		bool init = false;
 		long pout = 0, pin = 0, mid_p = 0, mid_i = 0;

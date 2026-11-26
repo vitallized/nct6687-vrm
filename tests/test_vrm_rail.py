@@ -241,6 +241,20 @@ def test_temp_above_200c_is_not_published(c_decode_bin: Path) -> None:
     assert r["temp"] == (200000, True, 200000, 200000)
 
 
+def test_lite_apply_does_not_seed_uninitialized_full_metrics(c_decode_bin: Path) -> None:
+    lines = subprocess.check_output(
+        [str(c_decode_bin), "rail_lite_uninit"], text=True
+    ).splitlines()
+    got = {line.split()[0]: [int(x) for x in line.split()[1:]] for line in lines}
+    assert got["vout"] == [1280, 1250, 1280]
+    assert got["iout"] == [18000, 15000, 18000]
+    assert got["pout"] == [24000000, 20000000, 24000000]
+    assert got["vin"] == [12100, 1]
+    assert got["temp"] == [0, 0]
+    assert got["iin"] == [0, 0]
+    assert got["pin"] == [0, 0]
+
+
 def test_first_temp_above_200c_does_not_seed_its_hist(c_decode_bin: Path) -> None:
     r = _rail(c_decode_bin, (1234, 12000, 1000, 1000000, 1023000, 5610, 101000000))
     assert r["valid"] is True

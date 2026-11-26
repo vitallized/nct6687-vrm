@@ -723,6 +723,60 @@ def test_a_failed_word_logs_its_command_status_and_the_master(c_mailbox_bin: Pat
 def test_a_stuck_start_logs_a_timeout_without_a_status(c_mailbox_bin: Path) -> None:
     got = _lite(c_mailbox_bin, "--want-full", "--stuck-start")
     assert got["cpu_valid"] == 0
+    assert got["sampled"] == 0
     assert got["fail_notes"] == 1
     # The first word of a full sample is VOUT.
     assert (got["fail_cmd"], got["fail_rc"], got["fail_sts"]) == (0x8B, -errno.ETIMEDOUT, -1)
+
+
+def test_demand_sampled_result_distinguishes_skip_fail_lite_and_full(c_mailbox_bin: Path) -> None:
+    assert _lite(c_mailbox_bin)["sampled"] == 1  # lite
+    assert _lite(c_mailbox_bin, "--want-full")["sampled"] == 2  # full
+    assert _lite(c_mailbox_bin, "--want-full", "--fail", "read_word:0x96=0x02")["sampled"] == 0
+    assert _lite(c_mailbox_bin, "--want-full", "--reject-mux-restore")["sampled"] == 0
+    skipped = _demand(
+        c_mailbox_bin,
+        now=10_000,
+        demanded=False,
+        last_read=10_000 - 100,
+        last_updated=10_000 - FAN_CACHE_AGE,
+        cpu_valid=True,
+    )
+    assert skipped["sampled"] == 0
+
+
+def test_start_first_sleep_trims_gently_and_climbs_back_up(c_mailbox_bin: Path) -> None:
+    def nxt(cur: int, tries: int, elapsed: int) -> int:
+        out = subprocess.check_output(
+            [str(c_mailbox_bin), "start_first_next", str(cur), str(tries), str(elapsed)],
+            text=True,
+        )
+        return int(out.strip())
+
+    # First check already clear: gentle 100 us trim (not a 1000 us drop).
+    assert nxt(4000, 0, 4050) == 3900
+    # Cleared on 1st retry (sweet spot): unchanged.
+    assert nxt(4000, 1, 4900) == 4000
+    # Needed 3+ polls: climbs upward toward elapsed - 1000.
+    assert nxt(4000, 3, 7000) == 4400
+    assert nxt(5800, 2, 6900) == 5900
+    # Capped at 8000 us.
+    assert nxt(7900, 3, 12000) == 8000
+
+
+def test_kernel_inc_uses_sysfs_emit_suspend_and_sensor_gate() -> None:
+    text = (Path(__file__).resolve().parents[1] / "dkms" / "nct6687_vrm.inc.c").read_text()
+    assert "sprintf(" not in text
+    assert "spin_lock_irqsave(" not in text
+    assert "jiffies_to_msecs(jiffies)" not in text
+    eff_now = text.split("static unsigned long nct_vrm_eff_now_ms", 1)[1].split("\nstatic ", 1)[0]
+    assert "return nct_vrm_mono_ms();" in eff_now
+    assert "static void nct_vrm_suspend(" in text
+    assert "static void nct_vrm_resume(" in text
+    resume = text.split("static void nct_vrm_resume", 1)[1].split("\nstatic ", 1)[0]
+    assert "data->vrm_rail[0].valid = false;" in resume
+    assert "data->vrm_last_updated = 0;" in resume
+    assert "nct_vrm_invalidate_smbus(data);" in resume
+    sched = text.split("static void nct_vrm_schedule_sensors", 1)[1].split("\nstatic ", 1)[0]
+    assert "smp_load_acquire(&data->valid)" in sched
+    assert "time_after(jiffies" in sched

@@ -16,7 +16,7 @@ import nct6687_vrm_overlay_tree as tree
 import nct6687_vrm_persist as persist
 
 ROOT = Path(__file__).resolve().parents[1]
-STOCK_R263 = Path(__file__).resolve().parent / "fixtures" / "nct6687_r263.c"
+STOCK_R265 = Path(__file__).resolve().parent / "fixtures" / "nct6687_r265.c"
 
 
 def _layout(tmp_path: Path) -> persist.PersistLayout:
@@ -165,7 +165,7 @@ def test_pre_transaction_restores_spliced_source_before_clear(
     persist.install(ROOT, layout)
     pkg = tmp_path / "src"
     pkg.mkdir()
-    stock = STOCK_R263.read_text()
+    stock = STOCK_R265.read_text()
     src = pkg / "nct6687.c"
     src.write_text(splice.apply(stock))
     bak = tree.backup_path(src)
@@ -186,7 +186,7 @@ def test_pre_transaction_keeps_includes_when_spliced_without_backup(
     pkg = tmp_path / "src"
     pkg.mkdir()
     src = pkg / "nct6687.c"
-    src.write_text(splice.apply(STOCK_R263.read_text()))
+    src.write_text(splice.apply(STOCK_R265.read_text()))
     inc = pkg / tree.INC_NAME
     inc.write_text("inc\n")
     monkeypatch.setattr(tree, "_pacman_owned_files", lambda: set())
@@ -317,7 +317,7 @@ def _ready_splice(tmp_path: Path) -> tuple[persist.PersistLayout, Path]:
     pkg = tmp_path / "src"
     pkg.mkdir()
     src = pkg / "nct6687.c"
-    shutil.copy2(STOCK_R263, src)
+    shutil.copy2(STOCK_R265, src)
     return layout, src
 
 
@@ -326,7 +326,7 @@ def test_post_transaction_splices_and_records_rebuild(tmp_path: Path) -> None:
     rebuilt: list[Path] = []
     rc = persist.post_transaction(layout, ROOT, src=src, rebuild=rebuilt.append)
     assert rc == 0
-    assert src.read_text() == splice.apply(STOCK_R263.read_text())
+    assert src.read_text() == splice.apply(STOCK_R265.read_text())
     assert rebuilt == [src]
 
 
@@ -372,7 +372,7 @@ def test_shipped_conf_sets_every_vrm_option_once(tmp_path: Path) -> None:
     # The conf is the reference: each module_param of the VRM include appears
     # once, with a legend above it. A new option has to be added there too.
     src = (ROOT / "dkms" / "nct6687_vrm.inc.c").read_text()
-    params = re.findall(r"^module_param\((\w+),", src, re.M)
+    params = re.findall(r"^module_param\((\w+),", src, re.MULTILINE)
     conf = (ROOT / "pacman-hook" / "nct6687-vrm.conf").read_text()
     names = [tok.split("=", 1)[0] for tok in _conf_options(conf)]
     assert sorted(names) == sorted(params)

@@ -102,3 +102,11 @@ def test_an_early_prefetch_shrinks_the_duration_used_to_schedule(
 def test_idle_is_three_intervals_after_the_last_burst(prefetch_bin: dict[str, str]) -> None:
     assert prefetch_bin["not_idle"] == "0"
     assert prefetch_bin["idle"] == "1"
+
+
+def test_pace_change_relocks_after_two_matching_gaps(prefetch_bin: dict[str, str]) -> None:
+    assert prefetch_bin["pace_miss"] == "now 0"
+    assert prefetch_bin["pace_miss_interval"] == "1000"
+    assert prefetch_bin["pace_adopt"] == "now 130"
+    assert prefetch_bin["pace_adopt_interval"] == "250"
+    assert prefetch_bin["pace_lock"] == "later 130"
