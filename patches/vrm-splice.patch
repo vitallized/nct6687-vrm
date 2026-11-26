@@ -4,7 +4,7 @@
  	enum kinds kind;
  
  	struct device *dev;
-+	const struct attribute_group *extra_groups[3];
++	const struct attribute_group *extra_groups[4];
 +
 +#include "nct6687_vrm_data.h"
  
@@ -171,14 +171,14 @@
  	INIT_DELAYED_WORK(&data->fan_watchdog_work, nct6687_fan_watchdog_work);
  	platform_set_drvdata(pdev, data);
  
-@@ -1424,13 +1465,32 @@
+@@ -1424,13 +1465,40 @@
  
  	nct6687_init_device(data);
  
++	nct_vrm_data_reset(data, vrm);
++
 +	/* r263 dropped the probe-time setup reads; update_device no longer scans. */
 +	nct_vrm_refresh_sensors(data);
-+
-+	nct_vrm_data_reset(data, vrm);
 +	err = nct_vrm_arm(data, dev);
 +	if (err)
 +		return err;
@@ -187,11 +187,19 @@
 +			 vrm_addr & 0xff, vrm_vout_exp, vrm_gt ? 1 : 0);
 +	else
 +		dev_info(dev, "VRM PMBus eSIO sensors built-in but disabled (modprobe nct6687 vrm=1)\n");
++	if (data->ec08_enabled)
++		dev_info(dev, "EC page-0x08 sensors enabled (CPU SA, Water Flow)\n");
 +
-+	/* r263 exposes the watchdog group on every board; VRM rides beside it. */
-+	data->extra_groups[0] = nct6687_fan_watchdog_groups[0];
-+	if (data->vrm_enabled)
-+		data->extra_groups[1] = &nct6687_vrm_group;
++	/* r263 exposes the watchdog group on every board; VRM/EC08 ride beside it. */
++	{
++		int ng = 0;
++
++		data->extra_groups[ng++] = nct6687_fan_watchdog_groups[0];
++		if (data->vrm_enabled)
++			data->extra_groups[ng++] = &nct6687_vrm_group;
++		if (data->ec08_enabled)
++			data->extra_groups[ng++] = &nct6687_ec08_group;
++	}
 +	nct_vrm_prime(data);
 +
  	scnprintf(build, sizeof(build), "%02d/%02d/%02d", nct6687_read(data, NCT6687_REG_BUILD_MONTH), nct6687_read(data, NCT6687_REG_BUILD_DAY), nct6687_read(data, NCT6687_REG_BUILD_YEAR));
@@ -205,7 +213,7 @@
  	if (IS_ERR(hwmon_dev))
  		return PTR_ERR(hwmon_dev);
  
-@@ -1446,6 +1506,7 @@
+@@ -1446,6 +1514,7 @@
  	 * User space is frozen, so no sysfs write can queue it again before resume.
  	 */
  	cancel_delayed_work_sync(&data->fan_watchdog_work);
@@ -213,7 +221,7 @@
  
  	mutex_lock(&data->update_lock);
  	data->hwm_cfg = nct6687_read(data, NCT6687_HWM_CFG);
-@@ -1474,6 +1535,7 @@
+@@ -1474,6 +1543,7 @@
  	}
  
  	mutex_unlock(&data->update_lock);

@@ -66,3 +66,9 @@
 	long vrm_ctrl_mc;
 	long vrm_ctrl_min;
 	long vrm_ctrl_max;
+	/* MSI MS-7D89 EC page-0x08 sensors (CPU SA 0x840, Water Flow 0x850). */
+	bool ec08_enabled;
+	bool ec08_sa_valid;
+	long ec08_sa_mv;
+	bool ec08_flow_valid;
+	long ec08_flow_ml_min;

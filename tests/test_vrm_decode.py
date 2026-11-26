@@ -47,3 +47,8 @@ def test_efficiency_warmup_is_a_plain_mean_not_the_first_sample(c_decode_bin: Pa
     assert n == 5
     assert pct == 96  # (76 + 4*90) / (53 + 4*100)
     assert int(old) == 100  # the seed-weighted blend stayed pinned
+
+
+def test_ec08_exhaustive_decode_sweep(c_decode_bin: Path) -> None:
+    out = subprocess.check_output([str(c_decode_bin), "sweep_ec08"], text=True).splitlines()
+    assert out == ["sa_invalid 512", "sa_valid 65024", "flow_invalid 8", "flow_valid 65528", "ok"]

@@ -54,6 +54,32 @@ static int vrm_vout_exp = -10;
 module_param(vrm_vout_exp, int, 0444);
 MODULE_PARM_DESC(vrm_vout_exp, "Fallback LINEAR16 exp if VOUT_MODE unknown (-16..15)");
 
+/* MSI MS-7D89 EC page-0x08 sensors (CPU SA 0x840/0x841, Water Flow 0x850/0x851).
+ * Read on the 1 Hz stock scan under EC_io_lock; never touches PMBus.
+ */
+static int vrm_ec08 = -1;
+module_param(vrm_ec08, int, 0444);
+MODULE_PARM_DESC(vrm_ec08, "MSI MS-7D89 EC page-0x08 sensors (CPU SA, Water Flow): -1=auto DMI (default), 0=off, 1=force on");
+
+static const struct dmi_system_id nct_ec08_dmi_table[] = {
+    {
+        .matches = {
+            DMI_MATCH(DMI_BOARD_VENDOR, "Micro-Star"),
+            DMI_MATCH(DMI_BOARD_NAME, "MS-7D89"),
+        },
+    },
+    {}
+};
+
+static bool nct_ec08_should_enable(void)
+{
+    if (vrm_ec08 == 0)
+        return false;
+    if (vrm_ec08 > 0)
+        return true;
+    return dmi_first_match(nct_ec08_dmi_table) != NULL;
+}
+
 #include "nct6687_vrm_decode.h"
 
 static unsigned long nct_vrm_mono_ms(void)
@@ -339,6 +365,11 @@ static void nct_vrm_suspend(struct nct6687_data* data)
 
 static void nct_vrm_resume(struct nct6687_data* data)
 {
+    if (READ_ONCE(nct_vrm_work_data)) {
+        /* Force a fresh 1 Hz stock + EC page-0x08 scan after resume. */
+        WRITE_ONCE(data->valid, false);
+        schedule_work(&nct_vrm_sensor_work);
+    }
     if (!data->vrm_enabled)
         return;
     mutex_lock(&nct_vrm_session_lock);
@@ -497,6 +528,11 @@ static void nct_vrm_data_reset(struct nct6687_data* data, bool enabled)
     data->vrm_ctrl_mc = 0;
     data->vrm_ctrl_min = 0;
     data->vrm_ctrl_max = 0;
+    data->ec08_enabled = nct_ec08_should_enable();
+    data->ec08_sa_valid = false;
+    data->ec08_sa_mv = 0;
+    data->ec08_flow_valid = false;
+    data->ec08_flow_ml_min = 0;
     nct_vrm_mos_ok = nct_vrm_mos_present();
     nct_vrm_publish_snap(data, false);
     if (enabled && data->valid) {
@@ -724,6 +760,32 @@ static void nct_vrm_prefetch_work_fn(struct work_struct* work)
     nct_vrm_run_sample(true);
 }
 
+/* MSI MS-7D89 EC page-0x08 sensors: CPU SA (0x840/0x841) and Water Flow
+ * (0x850/0x851). Piggybacks on the 1 Hz stock sensor refresh under update_lock;
+ * each pair holds EC_io_lock atomically and never touches the PMBus mailbox.
+ */
+static void nct_ec08_update(struct nct6687_data* data)
+{
+    u16 hi, lo;
+    long sa_mv = 0, flow_ml = 0;
+    bool sa_ok, flow_ok;
+
+    nct6687_read_pair(data, NCT_EC08_REG_CPU_SA, &hi, &lo);
+    sa_ok = nct_ec08_decode_sa_mv(hi, lo, &sa_mv);
+
+    nct6687_read_pair(data, NCT_EC08_REG_WATER_FLOW, &hi, &lo);
+    flow_ok = nct_ec08_decode_flow_ml_min(hi, lo, &flow_ml);
+
+    spin_lock(&nct_vrm_snap_lock);
+    data->ec08_sa_valid = sa_ok;
+    if (sa_ok)
+        data->ec08_sa_mv = sa_mv;
+    data->ec08_flow_valid = flow_ok;
+    if (flow_ok)
+        data->ec08_flow_ml_min = flow_ml;
+    spin_unlock(&nct_vrm_snap_lock);
+}
+
 /* 1 Hz fan/temp/volt scan. Runs on a worker so a reader never takes
  * EC_io_lock while a PAGE sample holds it. update_lock stays inside this
  * function; the VRM sample does not take it.
@@ -735,6 +797,8 @@ static void nct_vrm_refresh_sensors(struct nct6687_data* data)
         nct6687_update_voltage(data);
         nct6687_update_temperatures(data);
         nct6687_update_fans(data);
+        if (data->ec08_enabled)
+            nct_ec08_update(data);
         if (data->vrm_enabled) {
             nct_vrm_note_mos(data);
             WRITE_ONCE(data->vrm_mos_read_at, jiffies);
@@ -1267,4 +1331,88 @@ static struct attribute* nct6687_vrm_attrs[] = {
 static const struct attribute_group nct6687_vrm_group = {
     .attrs = nct6687_vrm_attrs,
     .is_visible = nct6687_vrm_attr_is_visible,
+};
+
+/* MSI MS-7D89 EC page-0x08 sysfs group:
+ *   in24_input / in24_label   "CPU SA"     (mV, standard hwmon voltage)
+ *   flow1_input / flow1_label "Water Flow" (mL/min, custom hwmon-style attr)
+ * Lives in its own extra_groups slot so it works independently of vrm=0/1.
+ */
+enum nct_ec08_ch {
+    NCT_EC08_CPU_SA,
+    NCT_EC08_WATER_FLOW,
+};
+
+static ssize_t nct_ec08_show(struct device* dev, struct device_attribute* attr, char* buf)
+{
+    struct sensor_device_attribute_2* sattr = to_sensor_dev_attr_2(attr);
+    struct nct6687_data* data;
+    bool valid = false;
+    long val = 0;
+
+    if (sattr->index == NCT_VRM_LABEL) {
+        if (sattr->nr == NCT_EC08_CPU_SA)
+            return sysfs_emit(buf, "CPU SA\n");
+        if (sattr->nr == NCT_EC08_WATER_FLOW)
+            return sysfs_emit(buf, "Water Flow\n");
+        return -EINVAL;
+    }
+
+    /* Stock 1 Hz scan, not a VRM PMBus demand. */
+    data = nct6687_update_device(dev);
+    if (!data->ec08_enabled)
+        return -ENODATA;
+
+    spin_lock(&nct_vrm_snap_lock);
+    if (sattr->nr == NCT_EC08_CPU_SA) {
+        valid = data->ec08_sa_valid;
+        val = data->ec08_sa_mv;
+    } else if (sattr->nr == NCT_EC08_WATER_FLOW) {
+        valid = data->ec08_flow_valid;
+        val = data->ec08_flow_ml_min;
+    }
+    spin_unlock(&nct_vrm_snap_lock);
+
+    if (!valid)
+        return -ENODATA;
+    return sysfs_emit(buf, "%ld\n", val);
+}
+
+static SENSOR_DEVICE_ATTR_2(in24_input, 0444, nct_ec08_show, NULL,
+    NCT_EC08_CPU_SA, NCT_VRM_INPUT);
+static SENSOR_DEVICE_ATTR_2(in24_label, 0444, nct_ec08_show, NULL,
+    NCT_EC08_CPU_SA, NCT_VRM_LABEL);
+static SENSOR_DEVICE_ATTR_2(flow1_input, 0444, nct_ec08_show, NULL,
+    NCT_EC08_WATER_FLOW, NCT_VRM_INPUT);
+static SENSOR_DEVICE_ATTR_2(flow1_label, 0444, nct_ec08_show, NULL,
+    NCT_EC08_WATER_FLOW, NCT_VRM_LABEL);
+
+static struct attribute* nct6687_ec08_attrs[] = {
+    &sensor_dev_attr_in24_input.dev_attr.attr,
+    &sensor_dev_attr_in24_label.dev_attr.attr,
+    &sensor_dev_attr_flow1_input.dev_attr.attr,
+    &sensor_dev_attr_flow1_label.dev_attr.attr,
+    NULL,
+};
+
+static umode_t nct6687_ec08_attr_is_visible(struct kobject* kobj,
+    struct attribute* attr, int idx)
+{
+    struct device* dev = kobj_to_dev(kobj);
+    struct nct6687_data* data = dev_get_drvdata(dev);
+    struct sensor_device_attribute_2* sattr =
+        container_of(attr, struct sensor_device_attribute_2, dev_attr.attr);
+
+    (void)idx;
+    if (!data || !data->ec08_enabled)
+        return 0;
+    /* Hide Water Flow when probe saw raw13 == 0x1FFF (0xFF/0xF8..0xFF, unattached). */
+    if (sattr->nr == NCT_EC08_WATER_FLOW && !data->ec08_flow_valid)
+        return 0;
+    return 0444;
+}
+
+static const struct attribute_group nct6687_ec08_group = {
+    .attrs = nct6687_ec08_attrs,
+    .is_visible = nct6687_ec08_attr_is_visible,
 };

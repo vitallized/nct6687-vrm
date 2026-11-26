@@ -84,6 +84,10 @@ static const char* const nct_vrm_published_attr_names[] = {
 	"temp21_label",
 	"temp21_min",
 	"temp21_max",
+	"in24_input",
+	"in24_label",
+	"flow1_input",
+	"flow1_label",
 	NULL,
 };
 

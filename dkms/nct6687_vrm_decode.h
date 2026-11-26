@@ -288,4 +288,44 @@ static int nct_vrm_eff_publish(bool init, long pout_uw, long pin_uw, long* pwm)
 	return 1;
 }
 
+/* MSI MS-7D89 NCT6687D EC page-0x08 sensors (HWiNFO 8.55, board 0x1fb1). */
+#define NCT_EC08_REG_CPU_SA 0x840 /* 0x840 hi, 0x841 lo */
+#define NCT_EC08_REG_WATER_FLOW 0x850 /* 0x850 hi, 0x851 lo */
+
+/* CPU SA voltage: EC page 0x08, regs 0x40 (hi) / 0x41 (lo).
+ * Invalid when hi == 0x00 or hi == 0xFF.
+ * raw10 = (hi << 2) | (lo >> 6), 0.002 V/LSB -> mV = raw10 * 2.
+ */
+static inline bool nct_ec08_decode_sa_mv(u16 raw_hi, u16 raw_lo, long* mv)
+{
+	unsigned hi = raw_hi & 0xffU;
+	unsigned lo = raw_lo & 0xffU;
+	unsigned raw10;
+
+	if (hi == 0x00U || hi == 0xffU)
+		return false;
+	raw10 = (hi << 2) | (lo >> 6);
+	*mv = (long)raw10 * 2L;
+	return true;
+}
+
+/* Water Flow (MS-7D89 / 0x1fb1): EC page 0x08, regs 0x50 (hi) / 0x51 (lo).
+ * raw13 = (hi << 5) | (lo >> 3).
+ * All-ones (raw13 == 0x1FFF, i.e. hi == 0xFF and lo[7:3] == 0x1F) indicates an
+ * unpopulated/unattached flow register on MS-7D89 and is treated as invalid.
+ * L/min = (raw13 / 98.0) * 0.25 = raw13 / 392.0.
+ * Returns true and stores rounded milli-L/min (mL/min) in *ml_min when valid.
+ */
+static inline bool nct_ec08_decode_flow_ml_min(u16 raw_hi, u16 raw_lo, long* ml_min)
+{
+	unsigned hi = raw_hi & 0xffU;
+	unsigned lo = raw_lo & 0xffU;
+	unsigned raw13 = (hi << 5) | (lo >> 3);
+
+	if (raw13 == 0x1fffU)
+		return false;
+	*ml_min = ((long)raw13 * 1000L + 196L) / 392L;
+	return true;
+}
+
 #endif

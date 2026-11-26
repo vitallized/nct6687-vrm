@@ -211,6 +211,156 @@
       ],
       "expect": 15,
       "note": "LINEAR11 0x83FF N=-16, Y=1023: (1023*1000)>>16 = 15 (clamping -exp to 15 gave 31)"
+    },
+    {
+      "name": "ec08_sa_invalid_hi_zero",
+      "fn": "decode_sa_mv",
+      "args": [
+        0,
+        192
+      ],
+      "expect": -1,
+      "note": "CPU SA validity guard: hi == 0x00 is invalid regardless of lo"
+    },
+    {
+      "name": "ec08_sa_invalid_hi_ff",
+      "fn": "decode_sa_mv",
+      "args": [
+        255,
+        0
+      ],
+      "expect": -1,
+      "note": "CPU SA validity guard: hi == 0xFF is invalid regardless of lo"
+    },
+    {
+      "name": "ec08_sa_min_valid",
+      "fn": "decode_sa_mv",
+      "args": [
+        1,
+        0
+      ],
+      "expect": 8,
+      "note": "CPU SA min valid: hi=0x01, lo=0x00 -> raw10=4 -> 8 mV"
+    },
+    {
+      "name": "ec08_sa_1200mv",
+      "fn": "decode_sa_mv",
+      "args": [
+        150,
+        0
+      ],
+      "expect": 1200,
+      "note": "CPU SA 1.200 V BIOS override: hi=0x96, lo=0x00 -> raw10=600 -> 1200 mV"
+    },
+    {
+      "name": "ec08_sa_1206mv",
+      "fn": "decode_sa_mv",
+      "args": [
+        150,
+        192
+      ],
+      "expect": 1206,
+      "note": "CPU SA 1.206 V BIOS readout: hi=0x96, lo=0xC0 -> raw10=603 -> 1206 mV"
+    },
+    {
+      "name": "ec08_sa_ignores_low_6_bits",
+      "fn": "decode_sa_mv",
+      "args": [
+        150,
+        255
+      ],
+      "expect": 1206,
+      "note": "CPU SA uses only lo[7:6]: hi=0x96, lo=0xFF -> raw10=603 -> 1206 mV"
+    },
+    {
+      "name": "ec08_sa_max_valid",
+      "fn": "decode_sa_mv",
+      "args": [
+        254,
+        192
+      ],
+      "expect": 2038,
+      "note": "CPU SA max valid: hi=0xFE, lo=0xC0 -> raw10=1019 -> 2038 mV"
+    },
+    {
+      "name": "ec08_flow_zero",
+      "fn": "decode_flow_ml_min",
+      "args": [
+        0,
+        0
+      ],
+      "expect": 0,
+      "note": "Water Flow unattached/stopped: raw13=0 -> 0 mL/min"
+    },
+    {
+      "name": "ec08_flow_ignores_low_3_bits",
+      "fn": "decode_flow_ml_min",
+      "args": [
+        0,
+        7
+      ],
+      "expect": 0,
+      "note": "Water Flow uses only lo[7:3]: hi=0x00, lo=0x07 -> raw13=0 -> 0 mL/min"
+    },
+    {
+      "name": "ec08_flow_lsb_rounds",
+      "fn": "decode_flow_ml_min",
+      "args": [
+        0,
+        8
+      ],
+      "expect": 3,
+      "note": "Water Flow 1 LSB: raw13=1 -> 1000/392 = 2.551 mL/min -> 3 mL/min"
+    },
+    {
+      "name": "ec08_flow_1_lpm_exact",
+      "fn": "decode_flow_ml_min",
+      "args": [
+        12,
+        64
+      ],
+      "expect": 1000,
+      "note": "Water Flow 1.000 L/min: hi=0x0C, lo=0x40 -> raw13=392 -> 1000 mL/min"
+    },
+    {
+      "name": "ec08_flow_2_5_lpm_exact",
+      "fn": "decode_flow_ml_min",
+      "args": [
+        30,
+        160
+      ],
+      "expect": 2500,
+      "note": "Water Flow 2.500 L/min: hi=0x1E, lo=0xA0 -> raw13=980 -> 2500 mL/min"
+    },
+    {
+      "name": "ec08_flow_max_valid_13bit",
+      "fn": "decode_flow_ml_min",
+      "args": [
+        255,
+        240
+      ],
+      "expect": 20893,
+      "note": "Water Flow max valid raw13=8190 (0x1FFE): (8190*1000+196)/392 = 20893 mL/min"
+    },
+    {
+      "name": "ec08_flow_invalid_all_ones_f8",
+      "fn": "decode_flow_ml_min",
+      "args": [
+        255,
+        248
+      ],
+      "expect": -1,
+      "note": "Water Flow invalid sentinel: hi=0xFF, lo=0xF8 -> raw13=0x1FFF (unattached)"
+    },
+    {
+      "name": "ec08_flow_invalid_all_ones_ff",
+      "fn": "decode_flow_ml_min",
+      "args": [
+        255,
+        255
+      ],
+      "expect": -1,
+      "note": "Water Flow invalid sentinel: hi=0xFF, lo=0xFF -> raw13=0x1FFF (observed live on MS-7D89)"
     }
   ]
 }

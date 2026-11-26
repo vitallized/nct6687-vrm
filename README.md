@@ -68,6 +68,8 @@ sensors
 |-------|---------|------|
 | `in20_input` | CPU VOUT | mV |
 | `in21_input` | CPU VIN | mV |
+| `in24_input` | CPU SA (MSI MS-7D89 EC page `0x08`, `0x840`/`0x841`; `vrm_ec08`) | mV |
+| `flow1_input` | Water Flow (MSI MS-7D89 EC page `0x08`, `0x850`/`0x851`; `vrm_ec08`, hidden if unattached `0x1FFF`) | mL/min |
 | `curr1_input` | CPU IOUT (`READ_IOUT`, 0.1 A/count) | mA |
 | `curr3_input` | CPU IIN (`READ_IIN`, 0.01 A/count) | mA |
 | `power1_input` | CPU POUT | µW |

@@ -37,6 +37,9 @@ static void usage(void)
 		"       vrm_decode decode_pin_uw RAW\n"
 		"       vrm_decode efficiency_pcm POUT_UW PIN_UW\n"
 		"       vrm_decode efficiency_pwm POUT_UW PIN_UW\n"
+		"       vrm_decode decode_sa_mv HI LO\n"
+		"       vrm_decode decode_flow_ml_min HI LO\n"
+		"       vrm_decode sweep_ec08\n"
 		"       vrm_decode rail_seq VOUT,VIN,IOUT,POUT,TEMP,IIN,PIN...\n"
 		"       vrm_decode mos_seq MILLI_C...\n"
 		"       vrm_decode mos_milli WHOLE FRAC\n"
@@ -253,6 +256,46 @@ static int sweep_rigor(void)
 	return 0;
 }
 
+static int sweep_ec08(void)
+{
+	unsigned hi, lo;
+	int sa_invalid = 0, sa_valid = 0;
+	int flow_invalid = 0, flow_valid = 0;
+
+	for (hi = 0; hi < 256; hi++) {
+		for (lo = 0; lo < 256; lo++) {
+			long mv = -999, flow = -999;
+			bool sa_ok = nct_ec08_decode_sa_mv((u16)hi, (u16)lo, &mv);
+			bool flow_ok = nct_ec08_decode_flow_ml_min((u16)hi, (u16)lo, &flow);
+			unsigned raw10 = (hi << 2) | (lo >> 6);
+			unsigned raw13 = (hi << 5) | (lo >> 3);
+			long expect_flow = ((long)raw13 * 1000L + 196L) / 392L;
+
+			if (hi == 0x00 || hi == 0xff) {
+				if (sa_ok || mv != -999)
+					return sweep_fail("sa_invalid", (hi << 8) | lo, mv, -999);
+				sa_invalid++;
+			} else {
+				if (!sa_ok || mv != (long)raw10 * 2L)
+					return sweep_fail("sa_valid", (hi << 8) | lo, mv, (long)raw10 * 2L);
+				sa_valid++;
+			}
+			if (raw13 == 0x1fffU) {
+				if (flow_ok || flow != -999)
+					return sweep_fail("flow_invalid", (hi << 8) | lo, flow, -999);
+				flow_invalid++;
+			} else {
+				if (!flow_ok || flow != expect_flow)
+					return sweep_fail("flow_valid", (hi << 8) | lo, flow, expect_flow);
+				flow_valid++;
+			}
+		}
+	}
+	printf("sa_invalid %d\nsa_valid %d\nflow_invalid %d\nflow_valid %d\nok\n",
+		sa_invalid, sa_valid, flow_invalid, flow_valid);
+	return 0;
+}
+
 static int rail_seq(int n, char** samples)
 {
 	static const char* const names[NCT_VRM_NMETRIC] = {
@@ -424,6 +467,8 @@ int main(int argc, char** argv)
 	}
 	if (argc == 2 && !strcmp(argv[1], "sweep_rigor"))
 		return sweep_rigor();
+	if (argc == 2 && !strcmp(argv[1], "sweep_ec08"))
+		return sweep_ec08();
 	if (argc == 2 && !strcmp(argv[1], "eff_hold")) {
 		bool init = false;
 		long pout = 0, pin = 0, pwm = 0;
@@ -549,6 +594,26 @@ int main(int argc, char** argv)
 		printf("%ld\n",
 			nct_vrm_efficiency_pwm(strtol(argv[2], NULL, 0),
 				strtol(argv[3], NULL, 0)));
+		return 0;
+	}
+	if (!strcmp(fn, "decode_sa_mv") && argc == 4) {
+		long mv = -1;
+
+		if (!nct_ec08_decode_sa_mv((u16)strtoul(argv[2], NULL, 0),
+				(u16)strtoul(argv[3], NULL, 0), &mv))
+			printf("-1\n");
+		else
+			printf("%ld\n", mv);
+		return 0;
+	}
+	if (!strcmp(fn, "decode_flow_ml_min") && argc == 4) {
+		long ml = -1;
+
+		if (!nct_ec08_decode_flow_ml_min((u16)strtoul(argv[2], NULL, 0),
+				(u16)strtoul(argv[3], NULL, 0), &ml))
+			printf("-1\n");
+		else
+			printf("%ld\n", ml);
 		return 0;
 	}
 	usage();

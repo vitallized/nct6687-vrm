@@ -43,7 +43,7 @@ def test_data_header_inside_struct_before_update_lock(spliced: str) -> None:
     assert '#include "nct6687_vrm_data.h"' in struct
     assert struct.index("nct6687_vrm_data.h") < struct.index("struct mutex update_lock;")
     assert "struct mutex EC_io_lock;" in struct
-    assert "const struct attribute_group *extra_groups[3];" in struct
+    assert "const struct attribute_group *extra_groups[4];" in struct
 
 
 def test_ec_window_locked_again(spliced: str) -> None:
@@ -77,11 +77,13 @@ def test_probe_registers_vrm_group(spliced: str) -> None:
     assert "nct_vrm_data_reset(data, vrm);" in probe
     assert "nct_vrm_arm(data, dev);" in probe
     assert "nct_vrm_prime(data);" in probe
-    assert probe.index("nct6687_init_device(data);") < probe.index("nct_vrm_prime(data);")
-    assert probe.index("nct_vrm_prime(data);") < probe.index("devm_hwmon_device_register_with_info(")
+    assert probe.index("nct6687_init_device(data);") < probe.index("nct_vrm_data_reset(data, vrm);")
+    assert probe.index("nct_vrm_data_reset(data, vrm);") < probe.index("nct_vrm_refresh_sensors(data);")
     assert probe.index("nct_vrm_refresh_sensors(data);") < probe.index("nct_vrm_prime(data);")
-    assert "data->extra_groups[0] = nct6687_fan_watchdog_groups[0];" in probe
-    assert "data->extra_groups[1] = &nct6687_vrm_group;" in probe
+    assert probe.index("nct_vrm_prime(data);") < probe.index("devm_hwmon_device_register_with_info(")
+    assert "data->extra_groups[ng++] = nct6687_fan_watchdog_groups[0];" in probe
+    assert "data->extra_groups[ng++] = &nct6687_vrm_group;" in probe
+    assert "data->extra_groups[ng++] = &nct6687_ec08_group;" in probe
     assert "&nct6687_chip_info, data->extra_groups);" in probe
     assert "nct6687_fan_watchdog_groups);" not in probe
     susp = _func(spliced, "static int nct6687_suspend(struct device *dev)")

@@ -340,6 +340,10 @@ _PUBLISHED_NEED = (
     "temp3_max",
     "temp20_min",
     "temp20_max",
+    "in24_input",
+    "in24_label",
+    "flow1_input",
+    "flow1_label",
 )
 _PUBLISHED_BANNED = (
     "power1_min",
