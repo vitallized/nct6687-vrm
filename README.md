@@ -89,13 +89,13 @@ sensors
 
 **Reads never wait.** A VRM read returns the last sample and does not touch the EC. `vrm_sample_age` is that sample's age in milliseconds.
 
-**When a sample is taken.** Once a reader polls at a steady interval, the next sample starts just before its next read, so the value is a few tens of milliseconds old. Until the interval is known (the first two reads), or when it is uneven, a sample starts on the read and the next read gets it. Reads within 150 ms of each other count as one. Two programs polling at the same rate share one sample per interval; the second one sees it later by the gap between them. After the last read, sampling goes on for up to three intervals, then stops.
+**When a sample is taken.** Once a reader polls at a steady interval, the next sample starts just before its next read, so the value is a few tens of milliseconds old (more for a reader faster than 300 ms, whose samples leave less room). Until the interval is known (the first two reads), or when it is uneven, a sample starts on the read and the next read gets it. Reads within 150 ms of each other count as one. Two programs polling at the same rate share one sample per interval; the second one sees it later by the gap between them. After the last read, sampling goes on for up to three intervals, then stops.
 
 **Fans, temperatures and voltages** (the driver's own channels) are scanned about once a second, and once per poll for a program that polls every 400 ms or slower. When a VRM reader is active too, the scan runs together with the VRM sample, just before the next read. A channel that nobody has read for a minute is left out of the scan (`sensors.d` can hide some, and each costs two register reads); the first read of such a channel reads it on the spot, which can wait for a running VRM sample. Other reads do not wait for the VRM. On their own they cause no PMBus traffic: VRM sampling follows them, at 1 Hz, only within 10 s of a VRM read.
 
 **Failures.** A failed sample hides the VRM values (N/A) and retries after 0.25 s, then 1 s, 2 s and at most every 8 s, so a wedged VR does not hold the EC. `dmesg` gets a ratelimited line with the PMBus command, how it failed (START did not clear, or an error status), and the SMBus master's control (`0x60`), port (`0x61`) and speed (`0x62`) registers at that moment: `nct6687: VRM sample failed: last PMBus cmd 0x8c (proto 0x83) error status, status 0x02; master ctrl 0x60=… port/cfg 0x61=… speed 0x62=…`.
 
-**Readings that are not shown.** A negative IOUT, IIN, POUT or PIN, and a VRM TEMP or VRM CONTROLLER above 200 °C, is not published. The live value stays at the last good reading, low and high do not move, and `dmesg` gets a ratelimited `nct6687: VRM … not published` line.
+**Readings that are not shown.** A negative IOUT, IIN, POUT or PIN, and a VRM TEMP or VRM CONTROLLER above 200 °C, is not published. The live value stays at the last good reading, low and high do not move, and `dmesg` gets a ratelimited `nct6687: VRM … not published` line. On the iGPU rail a negative current or power is shown as 0: an idle iGPU reads just below zero all the time.
 
 **Low and high** are kept by the driver since load. Most channels use `*_min` / `*_max`. Power uses `power*_input_lowest` / `power*_input_highest`, because `sensors` prints `power*_min` / `power*_max` the wrong way round and has no `low` label for power. VRM MOS is `temp3_min` / `temp3_max`.
 
@@ -114,14 +114,16 @@ sensors
 
 Keeping page 4 selected across a transaction (INDEX + DATA per access) was tried and does not work on this EC: every word reads back 0. It needs 0xFF and then the page before each access, as the stock driver does.
 
-GT / iGPU is PMBus PAGE 1. Usually idle if you have a discrete GPU:
+**GT / iGPU** is PMBus PAGE 1, off by default. To try it until the next reload:
 
 ```sh
 sudo modprobe -r nct6687
 sudo modprobe nct6687 vrm=1 vrm_gt=1
 ```
 
-That adds `in22`, `in23`, `curr2`, `curr4`, `power2`, `power4`, `temp21`.
+That adds `in22`, `in23`, `curr2`, `curr4`, `power2`, `power4`, `temp21`. To keep it, set `vrm_gt=1` in `/etc/modprobe.d/nct6687-vrm.conf`. On MS-7D89 with a UHD 770 (2026-12-24) the rail sits at 1.10 V, near 0 A idle, and at 1.08 V, 9 A, 9-10 W out and 12 W in with the iGPU fully loaded.
+
+The rail is read only while a program shows one of these channels, once per poll of that program. Next to a fast reader (a HUD) it is read between the HUD's samples, so the HUD does not wait for it. The first read after 3 s without a fresh value waits for a new one, about 0.1 s. `vrm_sample_age` is the age of the CPU rail.
 
 ### Persist (Arch)
 

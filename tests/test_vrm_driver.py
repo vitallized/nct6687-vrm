@@ -24,7 +24,8 @@ def _out(c_driver_bin: Path, *args: str) -> str:
 
 def _run(c_driver_bin: Path, *readers: str, ms: int = 60_000, warm: int = 10_000,
          opts: tuple[str, ...] = ()) -> dict[str, int]:
-    """Readers are KIND:PERIOD:START[:STOP]; c = vrm_cpu, f = all channels, s = stock only."""
+    """Readers are KIND:PERIOD:START[:STOP]; c = vrm_cpu, f = all channels, n = all but the iGPU
+    rail, s = stock only."""
     text = _out(c_driver_bin, *opts, "run", str(ms), str(warm), *readers)
     pairs = (line.split("=", 1) for line in text.splitlines())
     return {k: int(v) for k, v in pairs if "," not in v}
@@ -369,6 +370,99 @@ def test_an_igpu_rail_at_0_v_is_a_reading_not_a_failure(c_driver_bin: Path, fast
     assert got["r0_nodata"] == 0
     assert got["bad_values"] == 0
     assert got["log_lines"] <= 1  # what the firmware left in 0x61/0x62
+
+
+@pytest.mark.parametrize("gt", [(), ("--gt",)])
+@pytest.mark.parametrize("late", [60, 90])
+def test_a_late_sample_costs_one_poll_not_the_next_fifteen(
+    c_driver_bin: Path, gt: tuple[str, ...], late: int
+) -> None:
+    # Live box, 2026-12-24: a sample that finished 11 ms after its read set the
+    # phase of the next one, so 15 polls in a row got a value 0.7 to 1 s old.
+    # The kernel starts the worker 29 ms late (median), 64 ms at worst.
+    old = n = 0
+    for seed in (1, 2, 3, 4):
+        got = _run(c_driver_bin, "f:998:300", ms=310_000,
+                   opts=("--fast=255", "--word-us=6500:13500", "--jitter=5",
+                         f"--latency={late}", f"--seed={seed}", *gt))
+        old, n = old + got["r0_old"], n + got["r0_n"]
+    assert old <= n * (0.002 if late == 60 else 0.015)
+
+
+@pytest.mark.parametrize("late_ms", [90, 120, 160, 300])
+@pytest.mark.parametrize("readers", [("f:998:300",), ("c:200:300",)])
+def test_one_late_worker_costs_one_poll(
+    c_driver_bin: Path, readers: tuple[str, ...], late_ms: int
+) -> None:
+    got = _run(c_driver_bin, *readers, opts=("--fast=255", f"--late-once=30000:{late_ms}"))
+    calm = _run(c_driver_bin, *readers, opts=("--fast=255",))
+    assert got["r0_old"] <= calm["r0_old"] + (1 if readers[0][0] == "f" else 2)
+
+
+# ---- the iGPU rail
+
+
+@pytest.mark.parametrize("readers", [("f:998:300",), ("f:998:300", "c:200:440")])
+def test_an_idle_igpu_reads_0_and_not_its_last_busy_value(
+    c_driver_bin: Path, readers: tuple[str, ...]
+) -> None:
+    # Live box, 2026-12-24: an idle iGPU's current sense reads -0.2 to -0.9 A.
+    # Negatives were dropped, so 4.8 A stayed on show and every poll logged.
+    busy = _run(c_driver_bin, *readers, opts=("--gt", "--word=0x8c:200"))
+    assert busy["gt_iout"] == 30_000
+    idle = _run(c_driver_bin, *readers, opts=("--gt-idle=30000", "--word=0x8c:200"))
+    assert idle["gt_iout"] == 0
+    assert idle["log_lines"] <= 1
+    assert idle["r0_nodata"] == 0
+
+
+@pytest.mark.parametrize("hud", [350, 440, 499])
+def test_the_igpu_rail_does_not_slow_the_hud(c_driver_bin: Path, hud: int) -> None:
+    # It was read inside the CPU sample: HUD values up to 0.4 s old, and a sixth
+    # of its samples lost. Word times as on the live box.
+    opts = ("--fast=255", "--word-us=7000:13000", "--jitter=5", "--latency=30")
+    off, on = (_run(c_driver_bin, "f:998:300", f"c:200:{hud}", opts=(*opts, *gt))
+               for gt in ((), ("--gt",)))
+    assert on["samples"] >= off["samples"] - 6  # of 250
+    assert on["r1_age_p95"] <= off["r1_age_p95"] + 30
+    assert on["r1_nodata"] == on["r0_nodata"] == 0
+    # The iGPU values are read once per pass of their reader, not long before it.
+    assert on["gt_words"] <= 7 * (on["r0_n"] + 13)
+    assert on["gt_age_max"] <= 500
+
+
+def test_a_lone_reader_gets_both_rails_equally_fresh(c_driver_bin: Path) -> None:
+    got = _run(c_driver_bin, "f:1000:300", opts=("--gt", "--word-us=7000:13000"))
+    assert got["r0_age_max"] <= FRESH_MS
+    assert got["gt_age_max"] <= FRESH_MS
+
+
+@pytest.mark.parametrize("reader", ["c:200:300", "n:1000:300"])
+def test_the_igpu_rail_is_not_read_when_nobody_shows_it(c_driver_bin: Path, reader: str) -> None:
+    got = _run(c_driver_bin, reader, opts=("--gt",))
+    assert got["gt_words"] == 0
+
+
+def test_a_rare_reader_of_the_igpu_rail_waits_for_a_new_value(c_driver_bin: Path) -> None:
+    # `sensors` by hand while only the HUD runs: not the value from its last run.
+    got = _run(c_driver_bin, "f:20000:300", "c:200:440", ms=100_000,
+               opts=("--gt", "--word-us=7000:13000"))
+    assert got["gt_age_max"] <= 500
+    assert got["gt_wait_max"] <= 150
+
+
+def test_a_dead_igpu_rail_costs_the_others_nothing(c_driver_bin: Path) -> None:
+    got = _run(c_driver_bin, "f:1000:300", "c:200:440", opts=("--gt-dead",))
+    assert got["r1_nodata"] == 0
+    assert got["r1_age_max"] <= 300
+    assert got["gt_words"] <= 12  # one try every 8 s, not one per read
+    assert got["bad_values"] == 0
+
+
+def test_the_vr_is_left_on_the_cpu_rail(c_driver_bin: Path) -> None:
+    # Unload and a warm reboot keep the VR's PAGE; other readers expect 0.
+    for readers in (("f:1000:300",), ("f:1000:300", "c:200:440")):
+        assert _run(c_driver_bin, *readers, opts=("--gt",))["vr_page"] == 0
 
 
 def test_a_failed_first_sample_does_not_delay_the_first_read(c_driver_bin: Path) -> None:

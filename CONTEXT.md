@@ -33,12 +33,16 @@ The members that live on `nct6687_data` for VRM cache, hist, and PAGE/VOUT_MODE 
 _Avoid_: STRUCT_FIELDS, Python field list
 
 **software hist**:
-Per-device min/max of PAGE samples, plus the stock VRM MOS thermistor (`temp3`). A negative IOUT, IIN, POUT, or PIN, and a PAGE or controller temperature above 200 °C, is logged and not published; the live value stays at the last published reading, so it cannot become the high. IOUT, IIN, and PIN are two's complement Direct. POUT can still be a LINEAR11 spike. VOUT/VIN/TEMP still take the signed value. POUT and PIN are published as `power*_input_lowest` / `power*_input_highest` so `sensors` prints lowest then highest.
+Per-device min/max of PAGE samples, plus the stock VRM MOS thermistor (`temp3`). A negative IOUT, IIN, POUT, or PIN, and a PAGE or controller temperature above 200 °C, is logged and not published; the live value stays at the last published reading, so it cannot become the high. On PAGE 1 a negative current or power is published as 0, because an idle iGPU reads just below zero. IOUT, IIN, and PIN are two's complement Direct. POUT can still be a LINEAR11 spike. VOUT/VIN/TEMP still take the signed value. POUT and PIN are published as `power*_input_lowest` / `power*_input_highest` so `sensors` prints lowest then highest.
 _Avoid_: hwmon chip min
 
 **lite sample**:
 A demand refresh that reads VOUT, IOUT and POUT only, for `vrm_cpu`. A **full sample** reads every word, just before the next poll of a reader that shows more than `vrm_cpu`, and at least every 2 s. Every channel but `vrm_cpu` shows the last full sample.
 _Avoid_: partial scan, fast sample
+
+**GT session**:
+The PAGE 1 read, in a window of its own, only while somebody reads a GT channel. For slow readers it follows the full sample and is published with it. Next to a reader faster than 400 ms it runs in the gap after a published sample. It ends on PAGE 0.
+_Avoid_: second rail scan, GT poll
 
 **eSIO session**:
 The demand session's hold on the eSIO window under `EC_io_lock`. Inside it the window is known idle after the session's own op, so the idle check is skipped, and `vrm_fast=1` applies (no port pause). The `/dev/port` helper never opens one.

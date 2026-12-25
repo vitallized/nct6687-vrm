@@ -638,12 +638,16 @@ int main(int argc, char** argv)
 		data.vrm_rail[0].valid = cpu_valid;
 		pmbus_dev = 1;
 		before = nlog;
-		res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt);
+		res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10);
+		if (sample_gt && res == NCT_VRM_SAMPLE_FULL)
+			nct_vrm_gt_session(&data, demand_hz, a, -10);
 		if (have_then) {
 			demand_now = then_now;
 			data.vrm_demand = true;
 			data.vrm_want_full = then_full;
-			res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt);
+			res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10);
+			if (sample_gt && res == NCT_VRM_SAMPLE_FULL)
+				nct_vrm_gt_session(&data, demand_hz, a, -10);
 		}
 		printf("io=%d\n", nlog > before);
 		printf("sampled=%d\n", (int)res);

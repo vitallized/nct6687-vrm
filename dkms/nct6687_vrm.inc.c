@@ -217,6 +217,7 @@ static unsigned long nct_vrm_full_took_ms;
  */
 struct nct_vrm_snap {
     struct nct_vrm_rail rail[2];
+    unsigned long gt_at; /* jiffies, for rail[1] */
     /* The CPU rail as the last full sample read it. Everything but vrm_cpu
      * shows these, so its POUT and PIN are always from one sample, also when
      * lite samples moved rail[0] on.
@@ -271,6 +272,7 @@ struct nct_vrm_visits {
 };
 static struct nct_vrm_visits nct_vrm_stock_visits; /* fans, temperatures, voltages */
 static struct nct_vrm_visits nct_vrm_full_visits; /* VRM values other than vrm_cpu */
+static struct nct_vrm_visits nct_vrm_gt_visits; /* the iGPU rail */
 /* A first pass, or one after a longer break, is taken for a 1 Hz reader. */
 #define NCT_VRM_VISIT_MAX_MS 60000UL
 #define NCT_VRM_VISIT_GUESS_MS 1000UL
@@ -298,6 +300,15 @@ static bool nct_vrm_visit_ahead(const struct nct_vrm_visits* v, unsigned long le
 
     return last && now + lead_ms >= last + gap && now < last + gone;
 }
+
+/* The iGPU rail is read only for somebody who shows it, because it doubles the
+ * bus time of a full sample. For slow readers it is part of the full sample.
+ * A reader faster than this (a HUD) has no room for that, so there it gets the
+ * gap after a sample that is already published.
+ */
+#define NCT_VRM_GT_SPLIT_MS 400UL
+/* A GT value older than this is not shown: the read waits for a new one. */
+#define NCT_VRM_GT_STALE_MS 3000UL
 
 static bool nct_vrm_recent(unsigned long last_ms)
 {
@@ -345,6 +356,7 @@ static void nct_vrm_publish_snap(struct nct6687_data* data, enum nct_vrm_sample_
 {
     spin_lock(&nct_vrm_snap_lock);
     memcpy(nct_vrm_snap.rail, data->vrm_rail, sizeof(nct_vrm_snap.rail));
+    nct_vrm_snap.gt_at = data->vrm_gt_at;
     if (res == NCT_VRM_SAMPLE_FULL)
         memcpy(nct_vrm_snap.cpu_full, data->vrm_rail[0].val, sizeof(nct_vrm_snap.cpu_full));
     nct_vrm_snap.ctrl_valid = data->vrm_ctrl_valid;
@@ -586,6 +598,7 @@ static void nct_vrm_data_reset(struct nct6687_data* data, bool enabled)
     nct_vrm_last_demand_ms = 0;
     nct_vrm_stock_visits = (struct nct_vrm_visits){ 0 };
     nct_vrm_full_visits = (struct nct_vrm_visits){ 0 };
+    nct_vrm_gt_visits = (struct nct_vrm_visits){ 0 };
     nct_vrm_full_ms = 0;
     nct_vrm_full_took_ms = 0;
     spin_lock(&nct_vrm_snap_lock);
@@ -634,27 +647,101 @@ static void nct_vrm_note_mos(struct nct6687_data* data)
     spin_unlock(&nct_vrm_snap_lock);
 }
 
+/* From now until the next timed sample is done, or 0 without a rhythm. A reader
+ * due within this time has to be served by the sample that starts now.
+ */
+static unsigned long nct_vrm_visit_lead_ms(void)
+{
+    unsigned long lead = 0;
+
+    spin_lock(&nct_vrm_prefetch_lock);
+    if (nct_vrm_prefetch_state.stable)
+        /* The next one also starts late: 53 ms at the 95th percentile
+         * under load (2026-12-24), so leave it the whole slack.
+         */
+        lead = nct_vrm_prefetch_state.interval_ms + NCT_VRM_PREFETCH_SLACK_MS +
+            max(nct_vrm_full_took_ms, NCT_VRM_PREFETCH_DEFAULT_DUR_MS);
+    spin_unlock(&nct_vrm_prefetch_lock);
+    return lead;
+}
+
 /* Is the coming sample for a reader of more than vrm_cpu? A timed one is if
  * that reader is due before the next timed one is done. One started by a read
  * is if such a reader came since the last full sample. Session lock held.
  */
 static bool nct_vrm_full_wanted(bool timed)
 {
-    unsigned long lead = 0;
+    unsigned long lead = timed ? nct_vrm_visit_lead_ms() : 0;
 
-    if (timed) {
-        spin_lock(&nct_vrm_prefetch_lock);
-        if (nct_vrm_prefetch_state.stable)
-            /* The next one also starts late: 53 ms at the 95th percentile
-             * under load (2026-12-24), so leave it the whole slack.
-             */
-            lead = nct_vrm_prefetch_state.interval_ms + NCT_VRM_PREFETCH_SLACK_MS +
-                max(nct_vrm_full_took_ms, NCT_VRM_PREFETCH_DEFAULT_DUR_MS);
-        spin_unlock(&nct_vrm_prefetch_lock);
-        if (lead)
-            return nct_vrm_visit_ahead(&nct_vrm_full_visits, lead);
-    }
+    if (lead)
+        return nct_vrm_visit_ahead(&nct_vrm_full_visits, lead);
     return READ_ONCE(nct_vrm_full_visits.last_ms) >= nct_vrm_full_ms;
+}
+
+static bool nct_vrm_fast_rhythm(void)
+{
+    bool fast;
+
+    spin_lock(&nct_vrm_prefetch_lock);
+    fast = nct_vrm_prefetch_state.stable && nct_vrm_prefetch_state.interval_ms < NCT_VRM_GT_SPLIT_MS;
+    spin_unlock(&nct_vrm_prefetch_lock);
+    return fast;
+}
+
+/* Of the value readers see. ULONG_MAX: there is none. */
+static unsigned long nct_vrm_gt_age_ms(void)
+{
+    unsigned long at;
+    bool valid;
+
+    spin_lock(&nct_vrm_snap_lock);
+    valid = nct_vrm_snap.rail[1].valid;
+    at = nct_vrm_snap.gt_at;
+    spin_unlock(&nct_vrm_snap_lock);
+    return valid ? jiffies_to_msecs(jiffies - at) : ULONG_MAX;
+}
+
+static bool nct_vrm_gt_read(struct nct6687_data* data)
+{
+    return nct_vrm_gt_session(data, HZ, (u8)(vrm_addr & 0xff), vrm_vout_exp);
+}
+
+/* The iGPU rail on its own. Session lock held. */
+static void nct_vrm_gt_refresh(struct nct6687_data* data)
+{
+    nct_vrm_gt_read(data);
+    nct_vrm_publish_snap(data, NCT_VRM_SAMPLE_NONE);
+}
+
+/* Next to a fast reader: after a CPU sample, if a reader of the iGPU rail is due
+ * before the gap after the next one is over. Once per pass of that reader.
+ */
+static void nct_vrm_gt_between(struct nct6687_data* data)
+{
+    unsigned long gap = READ_ONCE(nct_vrm_gt_visits.gap_ms);
+
+    if (!vrm_gt || !nct_vrm_fast_rhythm() ||
+        !nct_vrm_visit_ahead(&nct_vrm_gt_visits, nct_vrm_visit_lead_ms()))
+        return;
+    mutex_lock(&nct_vrm_session_lock);
+    if (nct_vrm_gt_age_ms() >= max(gap / 2, NCT_VRM_GT_SPLIT_MS))
+        nct_vrm_gt_refresh(data);
+    mutex_unlock(&nct_vrm_session_lock);
+}
+
+/* A read of the iGPU rail after nobody read it for a while. Like the stock
+ * channels, it waits for a new value once (about a tenth of a second) and is not
+ * shown the old one. Not while the bus or that rail is failing: then N/A at once.
+ */
+static void nct_vrm_gt_catch_up(struct nct6687_data* data)
+{
+    if (nct_vrm_gt_age_ms() <= NCT_VRM_GT_STALE_MS || READ_ONCE(data->vrm_fail_count) ||
+        !nct_vrm_gt_due(data, HZ) || !READ_ONCE(nct_vrm_work_data))
+        return;
+    mutex_lock(&nct_vrm_session_lock);
+    if (nct_vrm_gt_age_ms() > NCT_VRM_GT_STALE_MS)
+        nct_vrm_gt_refresh(data);
+    mutex_unlock(&nct_vrm_session_lock);
 }
 
 /* One refresh, then publish. demand: a reader or its prefetch timer wants it
@@ -673,7 +760,13 @@ static bool nct_vrm_refresh(struct nct6687_data* data, bool demand)
     data->vrm_want_full = nct_vrm_full_wanted(demand);
     start_ms = nct_vrm_mono_ms();
     res = nct_vrm_demand_session(data, HZ, floor ? floor : 1, (u8)(vrm_addr & 0xff),
-        vrm_vout_exp, vrm_gt);
+        vrm_vout_exp);
+    /* Before the publish and inside the time it took, so the prefetch leaves
+     * room for both and they are equally fresh.
+     */
+    if (res == NCT_VRM_SAMPLE_FULL && vrm_gt && !nct_vrm_fast_rhythm() &&
+        nct_vrm_recent(READ_ONCE(nct_vrm_gt_visits.last_ms)) && !nct_vrm_gt_read(data))
+        res = NCT_VRM_SAMPLE_NONE;
     if (res == NCT_VRM_SAMPLE_FULL) {
         nct_vrm_full_ms = start_ms;
         nct_vrm_full_took_ms = nct_vrm_mono_ms() - start_ms;
@@ -752,7 +845,18 @@ static void nct_vrm_run_sample(bool prefetch)
      */
     lead = 0;
     if (sampled && prefetch) {
-        lead = nct_vrm_prefetch_chain_ms(&nct_vrm_prefetch_state, dur);
+        /* The read this sample was for came before it was done. Time the next
+         * one from that read: keeping this one's phase missed the reads after
+         * it too, 15 in a row until it was well off (2026-12-24). A fast
+         * reader is back on time by itself, and the slack would cost it samples.
+         */
+        if (!nct_vrm_prefetch_state.expect &&
+            nct_vrm_prefetch_state.interval_ms >= NCT_VRM_PREFETCH_CAREFUL_MS) {
+            lead = nct_vrm_prefetch_delay_ms(&nct_vrm_prefetch_state, nct_vrm_mono_ms(), 20);
+            lead = nct_vrm_prefetch_lead_ms(&nct_vrm_prefetch_state, lead, false);
+        }
+        if (!lead)
+            lead = nct_vrm_prefetch_chain_ms(&nct_vrm_prefetch_state, dur);
     } else if (sampled && demanded && nct_vrm_prefetch_state.burst_seq == seq) {
         lead = nct_vrm_prefetch_delay_ms(&nct_vrm_prefetch_state, nct_vrm_mono_ms(), 20);
         lead = nct_vrm_prefetch_lead_ms(&nct_vrm_prefetch_state, lead, false);
@@ -777,6 +881,8 @@ static void nct_vrm_run_sample(bool prefetch)
         nct_vrm_scan(data);
         mutex_unlock(&data->update_lock);
     }
+    if (sampled)
+        nct_vrm_gt_between(data);
 }
 
 static void nct_vrm_now_work_fn(struct work_struct* work)
@@ -1086,6 +1192,10 @@ static ssize_t nct_vrm_show(struct device* dev, struct device_attribute* attr, c
      * pwm1. No GT efficiency channel.
      * The snap is one publish. eff_publish reads two smoothed powers.
      */
+    if (ch->page) {
+        nct_vrm_visit(&nct_vrm_gt_visits, nct_vrm_mono_ms());
+        nct_vrm_gt_catch_up(data);
+    }
     rc = nct_vrm_snap_read_chan(ch, sattr->index, &val);
     nct_vrm_kick(data, true, true);
     if (rc)

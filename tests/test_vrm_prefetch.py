@@ -87,11 +87,12 @@ def test_two_paces_fall_back(prefetch_bin: dict[str, str]) -> None:
 def test_an_early_prefetch_shrinks_the_duration_used_to_schedule(
     prefetch_bin: dict[str, str],
 ) -> None:
-    # 300 ms old, margin 40. 327 - 260 = 67. Still inside this gap, so no
-    # second refresh. The next one is 1000 - 67 - 40 = 893 ms out.
-    assert prefetch_bin["early"] == "later 893"
-    assert prefetch_bin["corrected_dur"] == "67"
-    assert prefetch_bin["after_correct"] == "later 893"
+    # 300 ms old, margin 40: 260 early. A 1 s reader gives up 180 at once and
+    # an eighth of the last 80: 327 - 190 = 137. Still inside this gap, so no
+    # second refresh. The next one is 1000 - 137 - 40 = 823 ms out.
+    assert prefetch_bin["early"] == "later 823"
+    assert prefetch_bin["corrected_dur"] == "137"
+    assert prefetch_bin["after_correct"] == "later 823"
     assert prefetch_bin["floor_dur"] == "40"
     assert prefetch_bin["dur_ign"] == "70"
 

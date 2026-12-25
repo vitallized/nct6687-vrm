@@ -4,7 +4,7 @@
  * is due.
  *
  * The eSIO save/arm/enable/body/disable/restore window is nct_vrm_mux_cycle.
- * Due-check, the EC lock, fail_count, the GT page, rail_apply, and recover
+ * Due-check, the EC lock, fail_count, the GT session, rail_apply, and recover
  * warnings stay here.
  *
  * The translation unit provides:
@@ -50,7 +50,7 @@ struct nct_vrm_fail_note {
 /* Kernel logs it, ratelimited. Host tests record it. */
 static void nct_vrm_warn_fail(const struct nct_vrm_fail_note* n);
 
-/* A full sample (every word, the controller temperature, efficiency, GT) is
+/* A full sample (every word, the controller temperature, efficiency) is
  * taken for the reader that shows those (vrm_want_full), and at least this
  * often. The samples between read VOUT, IOUT and POUT only, for vrm_cpu.
  */
@@ -92,7 +92,6 @@ static int nct_vrm_bus_recover(struct nct6687_data* data)
 struct nct_vrm_demand_job {
 	u8 addr;
 	int vout_exp;
-	bool sample_gt;
 	bool lite;
 	unsigned long hz;
 	long sample[NCT_VRM_NMETRIC];
@@ -153,11 +152,52 @@ static int nct_vrm_demand_fail(struct nct6687_data* data)
 	return nct_vrm_demand_fail_stage(data, "sample");
 }
 
+/* Window body for the iGPU rail. A failed read drops only this rail, with its
+ * own backoff, so a dead PAGE 1 costs the CPU rail nothing.
+ *
+ * An idle iGPU draws so little that the controller's current sense reads just
+ * below zero most of the time (-0.2 to -0.9 A on MS-7D89, 2026-12-24). That is
+ * no current, so it is published as 0. Dropping it, as on the CPU rail where a
+ * negative is a rare glitch, kept the last busy value on show while idle.
+ *
+ * Ends on PAGE 0. The next CPU sample needs that anyway, so this is no extra
+ * traffic, and the VR is not left on PAGE 1 at unload or for a warm reboot.
+ */
+static int nct_vrm_gt_body(struct nct6687_data* data, void* vctx)
+{
+	static const u8 no_less_than_0[] = {
+		NCT_VRM_IOUT, NCT_VRM_IIN, NCT_VRM_POUT, NCT_VRM_PIN,
+	};
+	struct nct_vrm_demand_job* job = vctx;
+	struct nct_vrm_rail* gt = &data->vrm_rail[1];
+	const char* stage = "GT sample";
+	unsigned i;
+
+	if (nct_vrm_sample_page(data, job->addr, 1, job->vout_exp, job->sample, NULL)) {
+		gt->valid = false;
+		data->vrm_gt_fails++;
+		data->vrm_gt_fail_at = nct_vrm_now();
+	} else {
+		for (i = 0; i < sizeof(no_less_than_0); i++)
+			if (job->sample[no_less_than_0[i]] < 0)
+				job->sample[no_less_than_0[i]] = 0;
+		nct_vrm_rail_apply(gt, job->sample);
+		data->vrm_gt_fails = 0;
+		data->vrm_gt_at = nct_vrm_now();
+		if (!nct_vrm_select_page(data, job->addr, 0))
+			return 0;
+		stage = "PAGE 0 select";
+	}
+	nct_vrm_note_fail(data, stage);
+	if (nct_vrm_bus_recover(data))
+		nct_vrm_warn_recover();
+	return 0;
+}
+
 static int nct_vrm_demand_body(struct nct6687_data* data, void* vctx)
 {
 	struct nct_vrm_demand_job* job = vctx;
 	struct nct_vrm_rail* cpu = &data->vrm_rail[0];
-	struct nct_vrm_rail* gt = &data->vrm_rail[1];
 
 	if (job->lite) {
 		/* The other words keep the last full sample's values and hist flags. */
@@ -192,27 +232,6 @@ static int nct_vrm_demand_body(struct nct6687_data* data, void* vctx)
 		nct_vrm_eff_now_ms());
 	data->vrm_last_updated = nct_vrm_now();
 
-	/* GT failure after a good CPU sample keeps CPU valid and does not
-	 * bump vrm_fail_count. The GT retry has its own backoff so a dead
-	 * PAGE 1 is not sampled on every fast CPU demand. A skip leaves the
-	 * previous GT slot alone.
-	 */
-	if (job->sample_gt && nct_vrm_gt_due(data, job->hz)) {
-		if (nct_vrm_sample_page(data, job->addr, 1, job->vout_exp, job->sample,
-				NULL)) {
-			gt->valid = false;
-			data->vrm_gt_fails++;
-			data->vrm_gt_fail_at = nct_vrm_now();
-			nct_vrm_note_fail(data, "GT sample");
-			if (nct_vrm_bus_recover(data))
-				nct_vrm_warn_recover();
-		} else {
-			nct_vrm_rail_apply(gt, job->sample);
-			data->vrm_gt_fails = 0;
-		}
-	} else if (!job->sample_gt) {
-		gt->valid = false;
-	}
 	return 0;
 }
 
@@ -222,19 +241,68 @@ enum nct_vrm_sample_res {
 	NCT_VRM_SAMPLE_FULL,
 };
 
+/* One EC window with this body in it. True if it closed cleanly. */
+static bool nct_vrm_window(struct nct6687_data* data,
+	int (*body)(struct nct6687_data* data, void* ctx), struct nct_vrm_demand_job* job)
+{
+	enum nct_vrm_mux_phase phase;
+
+	nct_vrm_ec_lock(data);
+	nct_vrm_win_session(true, nct_vrm_fast_mode());
+	phase = nct_vrm_mux_cycle(data, 0, body, nct_vrm_demand_fail, job,
+		nct_vrm_mux_keep_fw() ? NCT_VRM_MUX_KEEP_FW : 0);
+	nct_vrm_win_session(false, 0);
+	/* Reset the fail count only after the PAGE sample and the mux restore
+	 * both succeed. A failed restore drops the cache so backoff applies.
+	 * ARM/BODY already ran demand_fail inside the cycle, before restore.
+	 */
+	switch (phase) {
+	case NCT_VRM_MUX_OK:
+		data->vrm_fail_count = 0;
+		break;
+	case NCT_VRM_MUX_RESTORE:
+		nct_vrm_note_fail(data, "port/speed restore");
+		data->vrm_rail[0].valid = false;
+		data->vrm_rail[1].valid = false;
+		data->vrm_ctrl_valid = false;
+		nct_vrm_eff_reset(&data->vrm_eff_init);
+		data->vrm_fail_count++;
+		break;
+	case NCT_VRM_MUX_SAVE:
+		nct_vrm_demand_fail_stage(data, "mux save");
+		break;
+	case NCT_VRM_MUX_ARM:
+	case NCT_VRM_MUX_BODY:
+		break;
+	}
+	nct_vrm_ec_unlock(data);
+	return phase == NCT_VRM_MUX_OK;
+}
+
+/* The iGPU rail, in a window of its own so that a fan write can get in between.
+ * Not while the bus is failing: the CPU sample's backoff decides when to try that
+ * again. False if the window itself failed, which drops both rails.
+ */
+static bool nct_vrm_gt_session(struct nct6687_data* data, unsigned long hz, u8 addr, int vout_exp)
+{
+	struct nct_vrm_demand_job job = { .addr = addr, .vout_exp = vout_exp, .hz = hz };
+
+	if (!data->vrm_enabled || data->vrm_fail_count || !nct_vrm_gt_due(data, hz))
+		return true;
+	return nct_vrm_window(data, nct_vrm_gt_body, &job);
+}
+
 /* now/hz/floor are jiffies. floor is the 20 ms demand floor from the caller.
  * Returns LITE/FULL only when a sample actually ran and completed cleanly
  * (including mux restore); NONE when skipped or failed.
  */
 static enum nct_vrm_sample_res nct_vrm_demand_session(struct nct6687_data* data,
-	unsigned long hz, unsigned long floor, u8 addr, int vout_exp, bool sample_gt)
+	unsigned long hz, unsigned long floor, u8 addr, int vout_exp)
 {
 	struct nct_vrm_rail* cpu = &data->vrm_rail[0];
-	struct nct_vrm_rail* gt = &data->vrm_rail[1];
 	struct nct_vrm_demand_job job;
 	unsigned long now, age;
 	bool demanded;
-	enum nct_vrm_mux_phase phase;
 
 	if (!data->vrm_enabled)
 		return NCT_VRM_SAMPLE_NONE;
@@ -248,40 +316,10 @@ static enum nct_vrm_sample_res nct_vrm_demand_session(struct nct6687_data* data,
 
 	job.addr = addr;
 	job.vout_exp = vout_exp;
-	job.sample_gt = sample_gt;
 	job.hz = hz;
 	job.lite = demanded && cpu->valid && data->vrm_full_at && !data->vrm_want_full &&
 		now - data->vrm_full_at < NCT_VRM_FULL_EVERY(hz);
-	nct_vrm_ec_lock(data);
-	nct_vrm_win_session(true, nct_vrm_fast_mode());
-	phase = nct_vrm_mux_cycle(data, 0, nct_vrm_demand_body,
-		nct_vrm_demand_fail, &job, nct_vrm_mux_keep_fw() ? NCT_VRM_MUX_KEEP_FW : 0);
-	nct_vrm_win_session(false, 0);
-	/* Reset the fail count only after the PAGE sample and the mux restore
-	 * both succeed. A failed restore drops the cache so backoff applies.
-	 * ARM/BODY already ran demand_fail inside the cycle, before restore.
-	 */
-	switch (phase) {
-	case NCT_VRM_MUX_OK:
-		data->vrm_fail_count = 0;
-		break;
-	case NCT_VRM_MUX_RESTORE:
-		nct_vrm_note_fail(data, "port/speed restore");
-		cpu->valid = false;
-		gt->valid = false;
-		data->vrm_ctrl_valid = false;
-		nct_vrm_eff_reset(&data->vrm_eff_init);
-		data->vrm_fail_count++;
-		break;
-	case NCT_VRM_MUX_SAVE:
-		nct_vrm_demand_fail_stage(data, "mux save");
-		break;
-	case NCT_VRM_MUX_ARM:
-	case NCT_VRM_MUX_BODY:
-		break;
-	}
-	nct_vrm_ec_unlock(data);
-	if (phase != NCT_VRM_MUX_OK)
+	if (!nct_vrm_window(data, nct_vrm_demand_body, &job))
 		return NCT_VRM_SAMPLE_NONE;
 	return job.lite ? NCT_VRM_SAMPLE_LITE : NCT_VRM_SAMPLE_FULL;
 }

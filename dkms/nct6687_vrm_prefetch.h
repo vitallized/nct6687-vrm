@@ -45,6 +45,14 @@
  */
 #define NCT_VRM_PREFETCH_MIN_DUR_MS 40UL
 
+/* A sample that was early lets the next one start later. By all of it for a
+ * reader faster than this, where a miss costs little. A slower one is shown a
+ * value a whole interval old after a miss, so there the last 80 ms go by an
+ * eighth at a time: one lucky sample does not use up the slack.
+ */
+#define NCT_VRM_PREFETCH_CAREFUL_MS 300UL
+#define NCT_VRM_PREFETCH_CAREFUL_DIV 8UL
+
 enum nct_vrm_prefetch_act {
 	NCT_VRM_PREFETCH_NONE = 0,
 	NCT_VRM_PREFETCH_NOW,
@@ -295,6 +303,11 @@ static struct nct_vrm_prefetch_plan nct_vrm_prefetch_note(struct nct_vrm_prefetc
 		unsigned long early = sample_age_ms - NCT_VRM_PREFETCH_MARGIN_MS;
 		unsigned long dur = nct_vrm_prefetch_dur(st);
 
+		if (st->interval_ms >= NCT_VRM_PREFETCH_CAREFUL_MS) {
+			unsigned long last = early < NCT_VRM_PREFETCH_SLACK_MS ? early : NCT_VRM_PREFETCH_SLACK_MS;
+
+			early -= last - (last + NCT_VRM_PREFETCH_CAREFUL_DIV - 1) / NCT_VRM_PREFETCH_CAREFUL_DIV;
+		}
 		st->duration_ms = dur > early + NCT_VRM_PREFETCH_MIN_DUR_MS ?
 			dur - early : NCT_VRM_PREFETCH_MIN_DUR_MS;
 	}

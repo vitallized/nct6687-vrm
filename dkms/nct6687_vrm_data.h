@@ -27,6 +27,8 @@
 	/* PAGE 1 only. A GT miss backs off without slowing the CPU rail. */
 	unsigned vrm_gt_fails;
 	unsigned long vrm_gt_fail_at;
+	/* jiffies of the last good GT sample. Means something while rail 1 is valid. */
+	unsigned long vrm_gt_at;
 	/* Pre-arm 0x61/0x62 kept when a checked restore does not land. */
 	bool vrm_mux_hold;
 	u8 vrm_mux_cfg;

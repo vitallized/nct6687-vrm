@@ -2,7 +2,8 @@
  *
  * One place remembers min/max. The demand session decides when a PAGE sample
  * is stored. The MOS note is the stock temp3 reading, not a PMBus register.
- * IOUT/IIN/POUT/PIN: a negative is logged and not published. TEMP and the
+ * IOUT/IIN/POUT/PIN: a negative is logged and not published (the GT session
+ * makes it 0 before it gets here). TEMP and the
  * controller temperature: a reading above 200 °C is logged and not published.
  * The live value stays at the last published reading (0 if there has not been
  * one) and the hist does not move. VOUT/VIN, a negative TEMP and the MOS

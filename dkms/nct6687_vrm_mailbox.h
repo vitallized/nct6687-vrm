@@ -696,6 +696,22 @@ static bool nct_vrm_short_suspect(u8 page, u16 vout)
 	return page == 0 && vout == 0 && nct_vrm_short(NCT_VRM_FAST_SHORTCUTS);
 }
 
+/* PAGE write and readback, unless the VR is on that PAGE already. */
+static int nct_vrm_select_page(struct nct6687_data* data, u8 addr, u8 page)
+{
+	u8 page_r;
+
+	if (data->vrm_smbus_page == page)
+		return 0;
+	if (nct_vrm_write_byte(data, addr, 0x00, page) ||
+		nct_vrm_read_byte(data, addr, 0x00, &page_r) || page_r != page) {
+		nct_vrm_invalidate_smbus(data);
+		return -EIO;
+	}
+	data->vrm_smbus_page = page;
+	return 0;
+}
+
 static int nct_vrm_sample_page_words(struct nct6687_data* data, u8 addr, u8 page,
 	int vout_exp, long out[NCT_VRM_NMETRIC], u16* raw, bool lite);
 
@@ -712,23 +728,14 @@ static int nct_vrm_sample_page_words(struct nct6687_data* data, u8 addr, u8 page
 	int vout_exp, long out[NCT_VRM_NMETRIC], u16* raw, bool lite)
 {
 	u16 vout, iout = 0, iin = 0, pout, pin = 0, vin, temp;
-	u8 vout_mode, page_r;
+	u8 vout_mode;
 	long v_mv, p_mw, t_mc, i_ma, iin_ma, pin_uw;
 
 	if (page > 1)
 		return -EINVAL;
 
-	if (data->vrm_smbus_page != page) {
-		if (nct_vrm_write_byte(data, addr, 0x00, page) || nct_vrm_read_byte(data, addr, 0x00, &page_r)) {
-			nct_vrm_invalidate_smbus(data);
-			return -EIO;
-		}
-		if (page_r != page) {
-			nct_vrm_invalidate_smbus(data);
-			return -EIO;
-		}
-		data->vrm_smbus_page = page;
-	}
+	if (nct_vrm_select_page(data, addr, page))
+		return -EIO;
 
 	if (!data->vrm_vout_mode_valid[page]) {
 		if (nct_vrm_read_byte(data, addr, 0x20, &vout_mode)) {

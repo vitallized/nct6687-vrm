@@ -143,6 +143,8 @@ static struct nct6687_data* nct6687_update_device(struct device* dev)
 }
 
 /* xorshift: the same numbers on every machine. */
+/* --late-once=AT:MS: the first worker after AT starts MS late. */
+static unsigned long sim_late_at = ~0UL, sim_late_ms;
 static u32 sim_seed = 1, sim_jitter_ms, sim_latency_ms, sim_chaos;
 static unsigned long sim_chaos_to;
 
@@ -172,7 +174,8 @@ static unsigned long ec_early_fetch;
 /* 0x61, 0x62: what MS-7D89 firmware leaves, but a speed the driver never picks. */
 static u8 ec_smb[256] = { [0x61] = 0x04, [0x62] = 0x31 };
 static u8 vr_page;
-static bool vr_gt_off, vr_ramp, vr_master_on;
+static bool vr_gt_off, vr_gt_dead, vr_ramp, vr_master_on;
+static unsigned long vr_gt_idle_from = ~0UL;
 static u16 vr_ramp_n;
 static u32 vr_word_min_us = 4400, vr_word_max_us = 4400;
 static unsigned long ec_stuck_from, ec_stuck_to;
@@ -188,6 +191,7 @@ static u16 ec_words[256] = {
 };
 static u64 ec_done_ns;
 static unsigned ec_page_writes, ec_words_read;
+static unsigned long ec_gt_words;
 /* Fail every transaction while the clock is inside this window. */
 static unsigned long ec_fail_from, ec_fail_to;
 static u64 ec_block_ns; /* START written, window still open */
@@ -213,6 +217,7 @@ static void ec_start(void)
 		(vr_word_min_us + (vr_word_max_us > vr_word_min_us ? rnd(vr_word_max_us - vr_word_min_us) : 0)) * 1000ULL);
 	/* Write-to-clear: an old error stays until somebody clears it. */
 	ec_smb[0x03] |= now_ms() >= ec_fail_from && now_ms() < ec_fail_to;
+	ec_smb[0x03] |= vr_gt_dead && vr_page && ec_smb[0x63] == NCT_VRM_PROTO_RW;
 	if (now_ms() < sim_chaos_to && rnd(1000) < sim_chaos) {
 		ec_chaos_hits++;
 		switch (rnd(3)) {
@@ -238,10 +243,14 @@ static void ec_start(void)
 		break;
 	case NCT_VRM_PROTO_RW:
 		ec_words_read++;
+		ec_gt_words += vr_page;
 		/* Every GT word is the CPU's plus 100; the controller has no PAGE. */
 		word = vr_ramp ? vr_ramp_n : ec_words[cmd];
 		if (vr_page && cmd != 0x8e)
 			word = vr_gt_off ? 0 : word + 100;
+		/* Idle iGPU on MS-7D89: 1.1 V, and a current sense just below zero. */
+		if (vr_page && now_ms() >= vr_gt_idle_from && (cmd == 0x8c || cmd == 0x89 || cmd == 0x96 || cmd == 0x97))
+			word = cmd == 0x96 ? 0x07fe : (u16)-8;
 		if (ec_smb[0x03])
 			word = 0x3fff; /* what a failed read leaves must not be used */
 		ec_smb[0xb0] = word & 0xff;
@@ -362,6 +371,10 @@ static unsigned left_armed;
 static unsigned torn;
 /* Age of the full sample a full reader was shown, at worst. */
 static unsigned long full_age_max;
+/* Age of the iGPU values a reader of them was shown, at worst. */
+static unsigned long gt_age_max;
+/* A read of the iGPU rail that waits for a sample. */
+static unsigned long gt_wait_max;
 
 static void check_rail(int page)
 {
@@ -377,6 +390,8 @@ static void check_rail(int page)
 	int m;
 
 	for (m = 0; r->valid && !vr_ramp && m < NCT_VRM_NMETRIC; m++) {
+		if (page && vr_gt_idle_from != ~0UL && m != NCT_VRM_VOUT && m != NCT_VRM_VIN && m != NCT_VRM_TEMP)
+			continue;
 		long want = (page && vr_gt_off ? 0 : ec_words[cmds[m]] + (page ? 100 : 0)) * scale[m];
 
 		if (r->val[m] != want || r->min[m] != want || r->max[m] != want)
@@ -431,14 +446,22 @@ static void reader_pass(struct reader* r)
 	if (r->kind == 'c') {
 		if (show(&sensor_dev_attr_vrm_cpu) == -ENODATA && warm)
 			r->nodata++;
-	} else if (r->kind == 'f') {
+	} else if (r->kind == 'f' || r->kind == 'n') {
 		if (show(&sensor_dev_attr_in20_input) == -ENODATA && warm)
 			r->nodata++;
 		if (show(&sensor_dev_attr_power1_input) != show(&sensor_dev_attr_power3_input) && vr_ramp)
 			torn++;
 		show(&sensor_dev_attr_temp22_input);
-		if (vrm_gt && show(&sensor_dev_attr_in22_input) == -ENODATA && warm)
-			r->nodata++;
+		if (vrm_gt && r->kind == 'f') {
+			unsigned long t0 = now_ms();
+
+			if (show(&sensor_dev_attr_in22_input) == -ENODATA && warm)
+				r->nodata++;
+			if (now_ms() - t0 > gt_wait_max)
+				gt_wait_max = now_ms() - t0;
+			if (warm && nct_vrm_gt_age_ms() > gt_age_max)
+				gt_age_max = nct_vrm_gt_age_ms();
+		}
 	}
 	if (warm && r->n < MAX_READS)
 		r->vrm_age[r->n++] = age;
@@ -464,8 +487,11 @@ static unsigned long wait_ms_max;
 
 static bool must_wait(struct reader* r)
 {
-	return r->kind != 'c' && dev_data.EC_io_lock.held &&
-		!nct_stock_fresh(nct_stock_seen(hwmon_in, 0), now_ms());
+	if (r->kind != 'c' && dev_data.EC_io_lock.held &&
+		!nct_stock_fresh(nct_stock_seen(hwmon_in, 0), now_ms()))
+		return true;
+	return vrm_gt && r->kind == 'f' && nct_vrm_session_lock.held &&
+		nct_vrm_gt_age_ms() > NCT_VRM_GT_STALE_MS;
 }
 
 static void deliver(struct reader* r)
@@ -479,6 +505,8 @@ static void deliver(struct reader* r)
 		return;
 	}
 	r->waited_ms = 0;
+	/* A read that waits lets the others run, but not itself again. */
+	r->next_ns = ~0ULL;
 	reader_pass(r);
 	r->base_ns += r->period * 1000000ULL;
 	r->next_ns = r->base_ns + up_to_ms(sim_jitter_ms);
@@ -502,9 +530,18 @@ static void on_sleep(u64 until_ns)
 
 static bool run_work(struct work_struct* w)
 {
+	u64 start;
+
 	if (!w->pending)
 		return false;
-	deliver_until(sim_ns + up_to_ms(sim_latency_ms));
+	start = sim_ns + up_to_ms(sim_latency_ms);
+	if (now_ms() >= sim_late_at) {
+		start += sim_late_ms * 1000000ULL;
+		sim_late_at = ~0UL;
+	}
+	deliver_until(start);
+	if (sim_ns < start)
+		sim_ns = start;
 	w->pending = false;
 	w->running = true;
 	w->func(w);
@@ -624,6 +661,11 @@ static int cmd_run(int argc, char** argv)
 	printf("bad_values=%u\n", bad_values);
 	printf("chaos_hits=%u\n", ec_chaos_hits);
 	printf("full_age_max=%lu\n", full_age_max);
+	printf("gt_age_max=%ld\n", vrm_gt ? (long)gt_age_max : -1);
+	printf("gt_wait_max=%lu\n", gt_wait_max);
+	printf("gt_words=%lu\n", ec_gt_words);
+	printf("gt_iout=%ld\n", (long)nct_vrm_snap.rail[1].val[NCT_VRM_IOUT]);
+	printf("vr_page=%d\n", vr_page);
 	printf("mos=%ld\n", (long)dev_data.temperature[NCT_VRM_MOS_CH]);
 	printf("mos_min=%ld\n", show(&sensor_dev_attr_temp3_min));
 	printf("mos_max=%ld\n", show(&sensor_dev_attr_temp3_max));
@@ -650,6 +692,11 @@ static int cmd_run(int argc, char** argv)
 			printf("%s%lu", k ? "," : "", r->vrm_age[k]);
 		printf("\n");
 		qsort(r->vrm_age, r->n, sizeof(r->vrm_age[0]), cmp_ul);
+		/* Reads that missed the sample meant for them. */
+		unsigned old = 0;
+		for (unsigned k = 0; k < r->n; k++)
+			old += r->vrm_age[k] > r->period / 2;
+		printf("r%d_old=%u\n", i, old);
 		printf("r%d_age_p50=%lu\n", i, r->vrm_age[r->n / 2]);
 		printf("r%d_age_p95=%lu\n", i, r->vrm_age[(r->n - 1) * 95 / 100]);
 		printf("r%d_age_max=%lu\n", i, r->vrm_age[r->n - 1]);
@@ -746,6 +793,8 @@ int main(int argc, char** argv)
 			continue;
 		else if (sscanf(argv[i], "--word-us=%u:%u", &vr_word_min_us, &vr_word_max_us) == 2)
 			continue;
+		else if (sscanf(argv[i], "--late-once=%lu:%lu", &sim_late_at, &sim_late_ms) == 2)
+			sim_late_at += SIM_START_MS;
 		else if (!strcmp(argv[i], "--hidden"))
 			hide = true;
 		else if (!strncmp(argv[i], "--open=", 7))
@@ -756,6 +805,12 @@ int main(int argc, char** argv)
 			vr_ramp = true;
 		else if (!strcmp(argv[i], "--gt-off"))
 			vrm_gt = vr_gt_off = true;
+		else if (!strcmp(argv[i], "--gt-dead"))
+			vrm_gt = vr_gt_dead = true;
+		else if (sscanf(argv[i], "--gt-idle=%lu", &vr_gt_idle_from) == 1) {
+			vrm_gt = true;
+			vr_gt_idle_from += SIM_START_MS;
+		}
 		else if (sscanf(argv[i], "--stuck=%lu:%lu", &ec_stuck_from, &ec_stuck_to) == 2) {
 			ec_stuck_from += SIM_START_MS;
 			ec_stuck_to += SIM_START_MS;

@@ -11,7 +11,7 @@ Verified on **MSI MPG Z790 CARBON WIFI (MS-7D89)** — NCT6687 EC, Renesas multi
 | SMBus port | **0 only** |
 | Address | `0xC0` (7-bit `0x60`) |
 | PAGE 0 | CPU Vcore |
-| PAGE 1 | GT / iGPU (often zero with dGPU-only) |
+| PAGE 1 | GT / iGPU. Checked on MS-7D89 2026-12-24: 1.10 V and about 0 A idle, 1.08 V and 9 A with only the iGPU loaded. Its current sense reads -0.2 to -0.9 A at idle; the driver shows a negative current or power on this rail as 0 |
 
 Ports **2/3** have hung this EC in testing — do not use them.
 
@@ -68,7 +68,7 @@ What we use on MS-7D89:
 | POUT `0x96`, TEMP `0x8D` | LINEAR11 via `nct_vrm_linear11_milli` (integer millisi on this board). |
 | IOUT `0x8C` | Always `READ_IOUT`, Direct **0.1 A/LSB**, via `nct_vrm_decode_iout_ma` (`raw * 100` → mA). |
 | IIN `0x89` | `READ_IIN`, Direct **0.01 A/LSB**, via `nct_vrm_decode_iin_ma` (`raw * 10` → mA). |
-| PIN `0x97` | `READ_PIN`, Direct **1 W/LSB**, two's complement, via `nct_vrm_decode_pin_uw` (`nct_vrm_i16(raw) * 1000000` → µW). `0xFFFF` is −1 W. A negative IOUT, IIN, POUT, or PIN, and a TEMP (`0x8D`) or controller temperature (`0x8E`) above 200 °C, is not published (last published value kept) and is noted with `pr_warn_ratelimited`. Efficiency skips that sample. |
+| PIN `0x97` | `READ_PIN`, Direct **1 W/LSB**, two's complement, via `nct_vrm_decode_pin_uw` (`nct_vrm_i16(raw) * 1000000` → µW). `0xFFFF` is −1 W. A negative IOUT, IIN, POUT, or PIN, and a TEMP (`0x8D`) or controller temperature (`0x8E`) above 200 °C, is not published (last published value kept; on PAGE 1 a negative current or power is published as 0) and is noted with `pr_warn_ratelimited`. Efficiency skips that sample. |
 
 Sample order is VOUT, IOUT, POUT, PIN, IIN, VIN, TEMP, so the words that are compared with each other are read back to back and the slow ones come last. PAGE temperature is `0x8D`. `READ_TEMPERATURE_2` (`0x8E`, controller die) is one extra word per demand session, global, not per PAGE. `READ_TEMPERATURE_3` (`0x8F`) is not sampled. The words are separate commands and are not one snapshot. Efficiency is `nct_vrm_efficiency_pcm`: `POUT/PIN` as milli-percent, 100% when output power is at least input power, and 0 when either power is not positive. That cap is 100% when output is at least input, not a second read. `nct_vrm_efficiency_pwm` maps that to a count for read-only `pwm9`. libsensors 3.6.2 `get_type_scaling` returns `int`, so its 2.55 pwm factor is 2 and `sensors` prints count/2. 100% is 200. `pwm10` is not used: that build copies only four characters of a pwm filename, so `pwm10` would alias fan `pwm1`.
 
