@@ -83,32 +83,38 @@ class VrmSample:
 PAGE_NAMES = {0: "CPU", 1: "GT"}
 
 
-def format_sensors(s: VrmSample, name: str | None = None) -> str:
-    rail = name or PAGE_NAMES.get(s.page, f"PAGE{s.page}")
-    # PAGE 0 matches sensors: VRM VOUT. PAGE 1 keeps GT so the rails stay distinct.
-    tag = "VRM" if s.page == 0 else f"VRM {rail}"
+def _row(label: str, value: str, note: str = "") -> str:
+    return f"{label + ':':<20}{value:>13}" + (f"  ({note})" if note else "")
+
+
+def _tag(page: int) -> str:
+    # PAGE 0 matches sensors: VRM VOUT. PAGE 1 is VRM GT VOUT there too.
+    return "VRM" if page == 0 else f"VRM {PAGE_NAMES.get(page, f'PAGE{page}')}"
+
+
+def format_sensors(s: VrmSample) -> str:
+    """The driver's channel order and labels, each with its raw word and scale."""
+    rail = PAGE_NAMES.get(s.page, f"PAGE{s.page}")
+    tag = _tag(s.page)
+    eff = f"{(s.eff_pcm + 500) // 1000} %" if s.eff_pcm > 0 else "n/a"
     lines = [
         f"nct6687-vrm-0x{s.addr:02x}-{rail.lower()}",
         f"Adapter: NCT6687 eSIO SMBus @ 0x{s.base:04x}",
-        f"{tag} VOUT: {s.vout_v:8.3f} V  (RAW 0x{s.vout_raw:04x}, {s.vout_method})",
-        f"{tag} IOUT: {s.iout_a:8.3f} A  ({s.iout_method}; RAW 0x{s.iout_raw:04x})",
-        f"{tag} IIN:  {s.iin_a:8.3f} A  (READ_IIN 0.01A; RAW 0x{s.iin_raw:04x})",
-        f"{tag} POUT: {s.pout_w:8.3f} W  (RAW 0x{s.pout_raw:04x})",
-        f"{tag} PIN:  {s.pin_w:8.3f} W  (READ_PIN 1W; RAW 0x{s.pin_raw:04x})",
-        (
-            f"{tag} EFFICIENCY: {(s.eff_pcm + 500) // 1000:3d}%"
-            if s.eff_pcm > 0
-            else f"{tag} EFFICIENCY:   n/a"
-        ),
-        f"{tag} VIN:  {s.vin_v:8.3f} V  (Direct 10mV; RAW 0x{s.vin_raw:04x})",
-        f"{tag} TEMP: {s.temp_c:8.1f} °C (RAW 0x{s.temp_raw:04x})",
-        f"VOUT_MODE:     0x{s.vout_mode:02x}",
-        f"PAGE:          {s.page} ({rail})",
+        _row(f"{tag} VOUT", f"{s.vout_v:.3f} V", f"raw 0x{s.vout_raw:04x}, {s.vout_method}"),
+        _row(f"{tag} VIN", f"{s.vin_v:.3f} V", f"raw 0x{s.vin_raw:04x}, 10 mV"),
+        _row(f"{tag} IOUT", f"{s.iout_a:.3f} A", f"raw 0x{s.iout_raw:04x}, 0.1 A"),
+        _row(f"{tag} IIN", f"{s.iin_a:.3f} A", f"raw 0x{s.iin_raw:04x}, 0.01 A"),
+        _row(f"{tag} POUT", f"{s.pout_w:.3f} W", f"raw 0x{s.pout_raw:04x}, linear11"),
+        _row(f"{tag} PIN", f"{s.pin_w:.3f} W", f"raw 0x{s.pin_raw:04x}, 1 W"),
+        _row(f"{tag} EFFICIENCY", eff, "POUT/PIN of this one sample"),
+        _row(f"{tag} TEMP", f"{s.temp_c:.1f} °C", f"raw 0x{s.temp_raw:04x}, linear11"),
+        _row("PAGE", str(s.page), rail),
+        _row("VOUT_MODE", f"0x{s.vout_mode:02x}"),
     ]
     if s.capability is not None:
-        lines.append(f"CAPABILITY:    0x{s.capability:02x}")
+        lines.append(_row("CAPABILITY", f"0x{s.capability:02x}"))
     if s.status is not None:
-        lines.append(f"STATUS_BYTE:   0x{s.status:02x}")
+        lines.append(_row("STATUS_BYTE", f"0x{s.status:02x}"))
     return "\n".join(lines) + "\n"
 
 
@@ -244,30 +250,31 @@ def _vout_method(vout_mode: int, fallback_exp: int) -> str:
     return f"{kind}(exp={exp})"
 
 
-def format_temp_probe(s: VrmSample, vals: dict[str, int]) -> str:
-    """0x8E controller die and 0x8F TEMP pin, beside the power-stage read.
+def format_temp_probe(vals: dict[str, int]) -> str:
+    """--temps: 0x8E controller die and 0x8F TEMP pin, under the 0x8D row.
 
-    Both words are LINEAR11 millisi from nct6687_vrm_port, same as the kernel's
-    0x8E decode. A signed 16-bit reading of 0x07FB is 2043, not −5 °C.
+    Both are LINEAR11 millisi from nct6687_vrm_port, same as the kernel's 0x8E
+    decode. The controller has no PAGE, so its label has no GT.
     """
 
-    def line(cmd: str, name: str, prefix: str) -> str:
+    def row(label: str, cmd: str, prefix: str) -> str:
         if not vals.get(f"{prefix}_ok"):
-            return f"  {cmd} {name:<12} no answer"
+            return _row(label, "no answer", cmd)
         raw = vals.get(f"{prefix}_raw", 0)
-        mc = vals.get(f"{prefix}_mc", 0)
-        return f"  {cmd} {name:<12} {mc / 1000:6.1f} °C  RAW 0x{raw:04x}"
+        return _row(label, f"{vals[f'{prefix}_mc'] / 1000:.1f} °C", f"raw 0x{raw:04x}, {cmd}")
 
-    stage = f"  0x8D {'power stage':<12} {s.temp_c:6.1f} °C  RAW 0x{s.temp_raw:04x}"
-    body = "\n".join(
-        [
-            f"PAGE {s.page} temperature registers:",
-            stage,
-            line("0x8E", "controller", "temp2"),
-            line("0x8F", "TEMP pin", "temp3"),
-        ]
-    )
-    return body + "\n"
+    return "\n".join(
+        [row("VRM CONTROLLER", "0x8E", "temp2"), row("VRM TEMP PIN", "0x8F", "temp3")]
+    ) + "\n"
+
+
+def json_sample(s: VrmSample, vals: dict[str, int], *, temps: bool) -> dict:
+    """One --json object. With --temps, a register that did not answer is null."""
+    out = {**asdict(s), "rail": PAGE_NAMES.get(s.page, f"PAGE{s.page}")}
+    if temps:
+        for prefix, key in (("temp2", "controller_mc"), ("temp3", "temp_pin_mc")):
+            out[key] = vals.get(f"{prefix}_mc") if vals.get(f"{prefix}_ok") else None
+    return out
 
 
 def _sample_port(
@@ -408,14 +415,17 @@ def main() -> int:
                 print("ERROR: no successful PAGE samples", file=sys.stderr)
                 return 2
             if args.json:
-                payload = [{**asdict(s), "rail": PAGE_NAMES.get(s.page, f"PAGE{s.page}")} for s in samples]
+                payload = [
+                    json_sample(s, vals, temps=args.temps)
+                    for s, vals in zip(samples, probes, strict=True)
+                ]
                 out = payload[0] if args.page is not None and len(payload) == 1 else payload
                 print(json.dumps(out, indent=2 if args.loop is None else None))
             else:
-                for s, vals in zip(samples, probes):
+                for s, vals in zip(samples, probes, strict=True):
                     print(format_sensors(s), end="")
                     if args.temps:
-                        print(format_temp_probe(s, vals), end="")
+                        print(format_temp_probe(vals), end="")
                     print()
             if args.loop is None:
                 break

@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -56,19 +55,27 @@ def test_unloaded_loop_is_allowed() -> None:
 
 
 def test_temp_probe_uses_linear11_millisi() -> None:
-    sample = vrm._sample_from_port_text(
-        _PORT_STDOUT,
-        base=0xA20,
-        addr=0xC0,
-        page=0,
-        vout_exp=-10,
-    )
     text = vrm.format_temp_probe(
-        sample,
-        {"temp2_ok": 1, "temp2_raw": 0x07FB, "temp2_mc": -5000, "temp3_ok": 0},
+        {"temp2_ok": 1, "temp2_raw": 0x07FB, "temp2_mc": -5000, "temp3_ok": 0}
     )
-    assert "-5.0" in text
+    assert "-5.0 °C" in text
     assert "2043" not in text
+    assert "no answer" in text
+
+
+def test_text_output_has_the_drivers_labels_order_and_one_value_column() -> None:
+    # Labels and order of nct_vrm_chans[], which is what sensors shows.
+    want = ["VOUT", "VIN", "IOUT", "IIN", "POUT", "PIN", "EFFICIENCY", "TEMP"]
+    for page, tag in ((0, "VRM"), (1, "VRM GT")):
+        sample = vrm._sample_from_port_text(
+            _PORT_STDOUT, base=0xA20, addr=0xC0, page=page, vout_exp=-10
+        )
+        text = vrm.format_sensors(sample) + vrm.format_temp_probe({})
+        rows = [line for line in text.splitlines()[2:] if line]
+        labels = [r.split(":")[0] for r in rows]
+        assert labels[: len(want)] == [f"{tag} {w}" for w in want]
+        # Every value ends in the same column.
+        assert {len(r.split("  (")[0]) for r in rows} == {33}
 
 
 def test_port_tool_compiles(tmp_path: Path) -> None:
@@ -109,8 +116,8 @@ def test_port_text_json_emits_millisi() -> None:
     assert "1.234" in sensors
     assert "direct-R3" in sensors
 
-    payload = {**asdict(sample), "rail": vrm.PAGE_NAMES.get(sample.page, f"PAGE{sample.page}")}
-    data = json.loads(json.dumps(payload))
+    data = json.loads(json.dumps(vrm.json_sample(sample, {}, temps=False)))
+    assert "controller_mc" not in data
     assert data["rail"] == "CPU"
     assert data["vout_mv"] == 1234
     assert data["vin_mv"] == 12000
@@ -122,6 +129,16 @@ def test_port_text_json_emits_millisi() -> None:
     assert data["temp_mc"] == 40000
     assert data["vout_raw"] == 229
     assert "sts_page_wr" not in data
+
+
+def test_json_keeps_the_extra_temperatures() -> None:
+    # --json --temps read the two registers and then printed neither.
+    sample = vrm._sample_from_port_text(
+        _PORT_STDOUT, base=0xA20, addr=0xC0, page=0, vout_exp=-10
+    )
+    data = vrm.json_sample(sample, {"temp2_ok": 1, "temp2_mc": 40000, "temp3_ok": 0}, temps=True)
+    assert data["controller_mc"] == 40000
+    assert data["temp_pin_mc"] is None
 
 
 def _port_tree(tmp_path: Path, *, bin_mtime: int, c_mtime: int, h_mtime: int) -> Path:

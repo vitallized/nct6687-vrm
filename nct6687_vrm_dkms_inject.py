@@ -90,6 +90,8 @@ def print_health(h: overlay_health.OverlayHealth) -> int:
         )
     elif h.live_vrm is not None:
         print("Live module param vrm=" + h.live_vrm)
+    if h.live_module_outdated:
+        print("Live module: older than the installed build. Reboot, or reload nct6687")
     return 0 if h.ok else 1
 
 

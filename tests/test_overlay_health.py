@@ -14,6 +14,7 @@ import nct6687_vrm_overlay_tree as tree
 import nct6687_vrm_persist as manifest
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD_ID = b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0" + bytes(range(20))
 STOCK_R265 = Path(__file__).resolve().parent / "fixtures" / "nct6687_r265.c"
 
 
@@ -27,6 +28,7 @@ class World:
     def probe(self, **kw) -> health.OverlayHealth:
         kw.setdefault("repo", self.checkout)
         kw.setdefault("lib", self.layout.lib)
+        kw.setdefault("hook_dir", self.layout.hook_dir)
         return health.probe(self.src, sys_module=self.sys_module, **kw)
 
 
@@ -44,6 +46,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(manifest, "REPO_ROOT", checkout)
     monkeypatch.setattr(manifest, "INSTALLED_LIB", layout.lib)
     monkeypatch.setattr(tree, "_pacman_owned_files", lambda: set())
+    monkeypatch.setattr(tree, "installed_module_bytes", lambda: b"ELF" + BUILD_ID + b"rest")
     pkg = tmp_path / "usr" / "src" / "nct6687d-r265"
     pkg.mkdir(parents=True)
     src = pkg / "nct6687.c"
@@ -52,6 +55,8 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     sys_module = tmp_path / "sys" / "module" / "nct6687"
     (sys_module / "parameters").mkdir(parents=True)
     (sys_module / "parameters" / "vrm").write_text("Y\n")
+    (sys_module / "notes").mkdir()
+    (sys_module / "notes" / ".note.gnu.build-id").write_bytes(BUILD_ID)
     return World(checkout, layout, src, sys_module)
 
 
@@ -64,7 +69,9 @@ def test_fresh_splice_is_ok(world: World) -> None:
     assert h.ok
     assert h.spliced
     assert {f.name for f in h.tree} == {*manifest.DKMS_FILES, "nct6687.c"}
-    assert {f.name for f in h.payload} == {f.name for f in manifest.PAYLOAD}
+    hooks = {str(world.layout.hook_dir / f.name) for f in manifest.PAYLOAD if f.etc == "hook_dir"}
+    assert len(hooks) == 2
+    assert {f.name for f in h.payload} == {f.name for f in manifest.PAYLOAD} | hooks
     assert h.live_vrm == "Y"
     assert len(h.expected_extras) == len(manifest.DKMS_FILES) + 1
     assert not h.unexpected_extras
@@ -183,6 +190,34 @@ def test_spliced_source_but_stock_module_loaded(world: World) -> None:
     h = world.probe()
     assert h.live_module_stock
     assert not h.ok
+
+
+@pytest.mark.parametrize("damage", ["edit", "delete"])
+def test_a_pacman_hook_that_is_stale_or_gone_fails(world: World, damage: str) -> None:
+    """The copy in /usr/local was the only one checked. pacman runs the one in /etc."""
+    hook = world.layout.hook_dir / "nct6687-vrm-reinject.hook"
+    if damage == "edit":
+        hook.write_text("# old\n")
+    else:
+        hook.unlink()
+    h = world.probe()
+    assert _state(h.payload, str(hook)) == (health.STALE if damage == "edit" else health.MISSING)
+    assert not h.ok
+
+
+def test_a_newer_build_than_the_loaded_module_fails(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What the pacman hook leaves until a reboot: built, installed, not loaded."""
+    newer = BUILD_ID[:-1] + b"\xff"
+    monkeypatch.setattr(tree, "installed_module_bytes", lambda: b"ELF" + newer + b"rest")
+    h = world.probe()
+    assert h.live_module_outdated
+    assert cli.print_health(h) == 1
+    assert "older than the installed build" in capsys.readouterr().out
+    # Cannot read the installed one: nothing to compare, nothing to report.
+    monkeypatch.setattr(tree, "installed_module_bytes", lambda: None)
+    assert world.probe().ok
 
 
 def test_print_health_adapter(world: World, capsys: pytest.CaptureFixture[str]) -> None:

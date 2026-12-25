@@ -11,6 +11,8 @@ modprobe -r must succeed.
 from __future__ import annotations
 
 import glob
+import gzip
+import lzma
 import os
 import re
 import shutil
@@ -327,6 +329,24 @@ def parse_dkms(pkg_dir: Path) -> tuple[str, str]:
     if not pname or not pver:
         raise SystemExit("Could not parse dkms.conf")
     return pname, pver
+
+
+def installed_module_bytes() -> bytes | None:
+    """The nct6687.ko that modprobe would load now, decompressed. None if unknown."""
+    try:
+        out = subprocess.run(
+            ["modinfo", "-n", "nct6687"], capture_output=True, text=True, check=False
+        )
+        path = Path(out.stdout.strip())
+        if path.suffix == ".zst":
+            return subprocess.run(["zstd", "-dcq", str(path)], capture_output=True, check=True).stdout
+        if path.suffix == ".xz":
+            return lzma.decompress(path.read_bytes())
+        if path.suffix == ".gz":
+            return gzip.decompress(path.read_bytes())
+        return path.read_bytes()
+    except (OSError, subprocess.CalledProcessError, lzma.LZMAError):
+        return None
 
 
 def installed_kernels(pname: str, pver: str) -> list[str]:

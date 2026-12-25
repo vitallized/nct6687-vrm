@@ -7,7 +7,10 @@ References:
   would stage (manifest.resolve: running tree, then /usr/local). From the
   checkout that is the checkout; from /usr/local it is the install.
 - The /usr/local payload is compared to SOURCE_REPO, or to the running tree
-  when source.env has none.
+  when source.env has none. So are the pacman hooks in /etc.
+- The loaded module is compared to the installed one by build ID. Not by
+  srcversion: that ignores the included files, so every VRM version has the
+  same one.
 """
 
 from __future__ import annotations
@@ -41,6 +44,8 @@ class OverlayHealth:
     payload: list[FileHealth] = field(default_factory=list)
     source_env: str | None = None
     module_loaded: bool = False
+    # A newer build is installed than the one that is loaded.
+    live_module_outdated: bool = False
     live_vrm: str | None = None
 
     @property
@@ -64,6 +69,7 @@ class OverlayHealth:
             and self.tree_ok
             and self.payload_ok
             and not self.live_module_stock
+            and not self.live_module_outdated
         )
 
 
@@ -112,12 +118,16 @@ def _probe_tree(src: Path, repo: Path, lib: Path) -> list[FileHealth]:
     return out
 
 
-def _probe_payload(lib: Path, repo: Path) -> list[FileHealth]:
+def _probe_payload(lib: Path, repo: Path, hook_dir: Path) -> list[FileHealth]:
     reference_root = manifest.source_repo(lib) or repo
-    return [
-        _compare(f.name, lib / f.name, manifest.locate(reference_root, f.name))
-        for f in manifest.PAYLOAD
-    ]
+    out: list[FileHealth] = []
+    for f in manifest.PAYLOAD:
+        reference = manifest.locate(reference_root, f.name)
+        out.append(_compare(f.name, lib / f.name, reference))
+        if f.etc == "hook_dir":
+            # The copy in lib is only the source of this one.
+            out.append(_compare(str(hook_dir / f.name), hook_dir / f.name, reference))
+    return out
 
 
 def probe(
@@ -125,6 +135,7 @@ def probe(
     *,
     repo: Path | None = None,
     lib: Path | None = None,
+    hook_dir: Path | None = None,
     sys_module: Path = Path("/sys/module/nct6687"),
 ) -> OverlayHealth:
     repo = repo or manifest.REPO_ROOT
@@ -137,10 +148,19 @@ def probe(
         health.tree = _probe_tree(src, repo, lib)
     health.payload_installed = (lib / "nct6687_vrm_dkms_inject.py").is_file()
     if health.payload_installed:
-        health.payload = _probe_payload(lib, repo)
+        health.payload = _probe_payload(
+            lib, repo, hook_dir or manifest.PersistLayout().hook_dir
+        )
     env = lib / "source.env"
     health.source_env = env.read_text().rstrip() if env.is_file() else None
     health.module_loaded = sys_module.is_dir()
+    build_id = sys_module / "notes" / ".note.gnu.build-id"
+    if build_id.is_file():
+        installed = tree.installed_module_bytes()
+        # The note in sysfs is the ELF note as it stands in the file.
+        health.live_module_outdated = (
+            installed is not None and build_id.read_bytes() not in installed
+        )
     vrm = sys_module / "parameters" / "vrm"
     if vrm.is_file():
         health.live_vrm = vrm.read_text().strip()
