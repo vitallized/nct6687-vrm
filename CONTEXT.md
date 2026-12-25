@@ -37,7 +37,7 @@ Per-device min/max of PAGE samples, plus the stock VRM MOS thermistor (`temp3`).
 _Avoid_: hwmon chip min
 
 **lite sample**:
-A demand refresh that reads VOUT, IOUT and POUT only, while `vrm_cpu` is the only VRM attribute read. The other words keep the last full sample; a full sample runs at least every 2 s, and every sample is full for 5 s after any other VRM attribute is read.
+A demand refresh that reads VOUT, IOUT and POUT only, for `vrm_cpu`. A **full sample** reads every word, just before the next poll of a reader that shows more than `vrm_cpu`, and at least every 2 s. Every channel but `vrm_cpu` shows the last full sample.
 _Avoid_: partial scan, fast sample
 
 **eSIO session**:
@@ -45,8 +45,16 @@ The demand session's hold on the eSIO window under `EC_io_lock`. Inside it the w
 _Avoid_: lock scope, fast mode
 
 **VRM demand**:
-A VRM sysfs read (not a fan/temp attr) returns the cached PAGE sample and does not wait on the eSIO mailbox. A steady burst interval prefetches the next refresh so the sample is tens of milliseconds old, not a full interval. First demand after idle, a jumpy gap, or first-ever, refreshes on the read and uses the 20 ms floor. Background (fan/temp hook) stays 1 Hz and uses that same refresh. Consecutive PAGE failures back off (HZ/4 → 8 Hz).
+A VRM sysfs read (not a fan/temp attr) returns the cached PAGE sample and does not wait on the eSIO mailbox. A steady burst interval prefetches the next refresh so the sample is tens of milliseconds old, not a full interval. Without a known rhythm the read itself starts a refresh. Background (fan/temp hook) stays 1 Hz and uses that same refresh. Consecutive PAGE failures back off (HZ/4 → 8 Hz).
 _Avoid_: 1 Hz as the HUD rate
+
+**extra read**:
+A read by a second reader inside a rhythm that is already locked. It does not move the prefetch or start a refresh while the sample is under 1 s old. Two readers at one rate share one sample per interval, timed for the read after the longer gap.
+_Avoid_: outlier, jitter
+
+**stock scan**:
+The read of the distro driver's own fans, temperatures and voltages (and CPU SA, Water Flow). Once per poll for a reader at 400 ms or slower, else about 1 Hz. A VRM prefetch runs it when that reader's next poll comes before the next prefetch, so both are equally fresh. Without a prefetch, a worker runs it after the read that found it due. It covers the channels read in the last minute; a colder one is read by its reader.
+_Avoid_: full scan, sensor poll
 
 **upgrade persist**:
 Re-apply the DKMS splice after a distro `nct6687d` upgrade without unloading the live module. `pre_transaction` is PreTransaction-only — alone it strips live overlay extras; `post_transaction` puts them back.

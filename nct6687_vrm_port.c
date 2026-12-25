@@ -17,6 +17,13 @@
 
 #include "dkms/nct6687_vrm_mux.h"
 
+/* Only a driver session uses that shortcut. */
+static void nct_vrm_warn_open_poll(u8 quick, u8 real)
+{
+	(void)quick;
+	(void)real;
+}
+
 #ifndef NCT_VRM_PORT_TEST
 static int port_fd = -1;
 static int port_io_err;
@@ -93,13 +100,14 @@ struct port_job {
 	u8 addr;
 	u8 page;
 	int vout_exp;
-	int debug;
-	long* sample;
-	u16* raw;
-	u8* vout_mode;
-	u8* cap;
-	u8* status;
-	int temps;
+	bool debug;
+	bool temps;
+	/* Filled by a good sample. */
+	long sample[NCT_VRM_NMETRIC];
+	u16 raw[NCT_VRM_NMETRIC];
+	u8 vout_mode;
+	u8 cap;
+	u8 status;
 	int temp2_ok;
 	int temp3_ok;
 	u16 temp2_raw;
@@ -126,7 +134,7 @@ static int port_extra_temp(struct nct6687_data* data, u8 addr, u8 cmd, int* ok, 
 	return 0;
 }
 
-/* PAGE sample. raw receives that call's words. */
+/* PAGE sample, then the optional extras. */
 static int port_body(struct nct6687_data* data, void* vctx)
 {
 	struct port_job* job = vctx;
@@ -143,69 +151,40 @@ static int port_body(struct nct6687_data* data, void* vctx)
 		if (job->rc)
 			return job->rc;
 	}
-	/* CAP 0x19 / STATUS 0x78 stay in the body. The after hook is past the
-	 * SMB disable, and a read there leaves EN set across the mux restore.
-	 */
+	/* CAP 0x19 / STATUS 0x78 are debug-only, and still inside the mux window. */
 	if (job->debug) {
-		if (nct_vrm_read_byte(data, job->addr, 0x19, job->cap) ||
-			nct_vrm_read_byte(data, job->addr, 0x78, job->status)) {
+		if (nct_vrm_read_byte(data, job->addr, 0x19, &job->cap) ||
+			nct_vrm_read_byte(data, job->addr, 0x78, &job->status)) {
 			job->rc = -EIO;
 			return -EIO;
 		}
 	}
-	*job->vout_mode = data->vrm_vout_mode_valid[job->page]
+	job->vout_mode = data->vrm_vout_mode_valid[job->page]
 		? data->vrm_vout_mode_cache[job->page] : 0;
 	return 0;
 }
 
-static int mux_sample(struct nct6687_data* data, u8 addr, unsigned port_mux, u8 page,
-	int vout_exp, int debug, int temps, long sample[NCT_VRM_NMETRIC],
-	u16 raw[NCT_VRM_NMETRIC], u8* vout_mode, u8* cap, u8* status,
-	int* temp2_ok, u16* temp2_raw, int* temp3_ok, u16* temp3_raw)
+static int mux_sample(struct nct6687_data* data, struct port_job* job, unsigned port_mux)
 {
-	struct port_job job = {
-		.addr = addr,
-		.page = page,
-		.vout_exp = vout_exp,
-		.debug = debug,
-		.sample = sample,
-		.raw = raw,
-		.vout_mode = vout_mode,
-		.cap = cap,
-		.status = status,
-		.temps = temps,
-	};
-	enum nct_vrm_mux_phase phase;
+	enum nct_vrm_mux_phase phase = nct_vrm_mux_cycle(data, port_mux, port_body,
+		nct_vrm_recover, job, NCT_VRM_MUX_FAIL_DISABLES);
 
-	phase = nct_vrm_mux_cycle(data, port_mux, port_body, NULL,
-		nct_vrm_recover, &job, NCT_VRM_MUX_FAIL_DISABLES);
-	*temp2_ok = job.temp2_ok;
-	*temp2_raw = job.temp2_raw;
-	*temp3_ok = job.temp3_ok;
-	*temp3_raw = job.temp3_raw;
 	if (phase == NCT_VRM_MUX_OK || phase == NCT_VRM_MUX_RESTORE)
 		return 0;
-	if (phase == NCT_VRM_MUX_BODY)
-		return job.rc ? job.rc : -EIO;
-	return -EIO;
+	return phase == NCT_VRM_MUX_BODY && job->rc ? job->rc : -EIO;
 }
 
 #ifdef NCT_VRM_PORT_TEST
 /* Host harness calls this. Same sequence as main, without /dev/port. */
 int nct_vrm_port_trace(int debug, unsigned char* cap, unsigned char* status)
 {
-	struct nct6687_data data;
-	long sample[NCT_VRM_NMETRIC];
-	u16 raw[NCT_VRM_NMETRIC];
-	u8 vout_mode = 0;
-	int temp2_ok = 0, temp3_ok = 0;
-	u16 temp2_raw = 0, temp3_raw = 0;
+	struct nct6687_data data = { .addr = 0xa20, .vrm_smbus_page = -1 };
+	struct port_job job = { .addr = 0xc0, .vout_exp = -10, .debug = debug };
+	int rc = mux_sample(&data, &job, 0);
 
-	memset(&data, 0, sizeof(data));
-	data.addr = 0xa20;
-	data.vrm_smbus_page = -1;
-	return mux_sample(&data, 0xc0, 0, 0, -10, debug, 0, sample, raw, &vout_mode,
-		cap, status, &temp2_ok, &temp2_raw, &temp3_ok, &temp3_raw);
+	*cap = job.cap;
+	*status = job.status;
+	return rc;
 }
 #endif
 
@@ -225,20 +204,16 @@ static void usage(void)
 
 int main(int argc, char** argv)
 {
-	struct nct6687_data data;
-	long sample[NCT_VRM_NMETRIC];
-	u16 raw[NCT_VRM_NMETRIC];
+	struct nct6687_data data = { .vrm_smbus_page = -1 };
+	struct port_job job = { 0 };
 	unsigned base = 0xa20, addr = 0xc0, port_mux = 0, page = 0;
-	int vout_exp = -10, debug = 0, temps = 0, force = 0, i, rc;
-	int temp2_ok = 0, temp3_ok = 0;
-	u16 temp2_raw = 0, temp3_raw = 0;
-	u8 cap = 0, status = 0, vout_mode = 0;
+	int vout_exp = -10, force = 0, i, rc;
 
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--raw")) {
-			debug = 1;
+			job.debug = true;
 		} else if (!strcmp(argv[i], "--temps")) {
-			temps = 1;
+			job.temps = true;
 		} else if (!strcmp(argv[i], "--force")) {
 			force = 1;
 		} else if (i + 1 >= argc) {
@@ -279,19 +254,16 @@ int main(int argc, char** argv)
 		return 3;
 	}
 
-	memset(&data, 0, sizeof(data));
 	data.addr = base;
-	data.vrm_smbus_page = -1;
-	port_io_err = 0;
+	job.addr = (u8)addr;
+	job.page = (u8)page;
+	job.vout_exp = vout_exp;
 	port_fd = open("/dev/port", O_RDWR | O_SYNC);
 	if (port_fd < 0) {
 		perror("/dev/port");
 		return 1;
 	}
-	memset(raw, 0, sizeof(raw));
-	rc = mux_sample(&data, (u8)addr, port_mux, (u8)page, vout_exp, debug, temps,
-		sample, raw, &vout_mode, &cap, &status, &temp2_ok, &temp2_raw, &temp3_ok,
-		&temp3_raw);
+	rc = mux_sample(&data, &job, port_mux);
 	if (!rc && port_io_err)
 		rc = -EIO;
 	close(port_fd);
@@ -303,35 +275,35 @@ int main(int argc, char** argv)
 	printf("page=%u\n", page);
 	printf("addr=%u\n", addr);
 	printf("base=%u\n", base);
-	printf("vout_mv=%ld\n", sample[NCT_VRM_VOUT]);
-	printf("vin_mv=%ld\n", sample[NCT_VRM_VIN]);
-	printf("iout_ma=%ld\n", sample[NCT_VRM_IOUT]);
-	printf("pout_uw=%ld\n", sample[NCT_VRM_POUT]);
-	printf("temp_mc=%ld\n", sample[NCT_VRM_TEMP]);
-	printf("iin_ma=%ld\n", sample[NCT_VRM_IIN]);
-	printf("pin_uw=%ld\n", sample[NCT_VRM_PIN]);
-	printf("eff_pcm=%ld\n", nct_vrm_efficiency_pcm(sample[NCT_VRM_POUT], sample[NCT_VRM_PIN]));
-	printf("vout_mode=%u\n", vout_mode);
-	printf("vout_raw=%u\n", raw[NCT_VRM_VOUT]);
-	printf("vin_raw=%u\n", raw[NCT_VRM_VIN]);
-	printf("iout_raw=%u\n", raw[NCT_VRM_IOUT]);
-	printf("pout_raw=%u\n", raw[NCT_VRM_POUT]);
-	printf("temp_raw=%u\n", raw[NCT_VRM_TEMP]);
-	printf("iin_raw=%u\n", raw[NCT_VRM_IIN]);
-	printf("pin_raw=%u\n", raw[NCT_VRM_PIN]);
-	if (debug) {
-		printf("capability=%u\n", cap);
-		printf("status=%u\n", status);
+	printf("vout_mv=%ld\n", job.sample[NCT_VRM_VOUT]);
+	printf("vin_mv=%ld\n", job.sample[NCT_VRM_VIN]);
+	printf("iout_ma=%ld\n", job.sample[NCT_VRM_IOUT]);
+	printf("pout_uw=%ld\n", job.sample[NCT_VRM_POUT]);
+	printf("temp_mc=%ld\n", job.sample[NCT_VRM_TEMP]);
+	printf("iin_ma=%ld\n", job.sample[NCT_VRM_IIN]);
+	printf("pin_uw=%ld\n", job.sample[NCT_VRM_PIN]);
+	printf("eff_pcm=%ld\n", nct_vrm_efficiency_pcm(job.sample[NCT_VRM_POUT], job.sample[NCT_VRM_PIN]));
+	printf("vout_mode=%u\n", job.vout_mode);
+	printf("vout_raw=%u\n", job.raw[NCT_VRM_VOUT]);
+	printf("vin_raw=%u\n", job.raw[NCT_VRM_VIN]);
+	printf("iout_raw=%u\n", job.raw[NCT_VRM_IOUT]);
+	printf("pout_raw=%u\n", job.raw[NCT_VRM_POUT]);
+	printf("temp_raw=%u\n", job.raw[NCT_VRM_TEMP]);
+	printf("iin_raw=%u\n", job.raw[NCT_VRM_IIN]);
+	printf("pin_raw=%u\n", job.raw[NCT_VRM_PIN]);
+	if (job.debug) {
+		printf("capability=%u\n", job.cap);
+		printf("status=%u\n", job.status);
 	}
-	if (temps) {
-		printf("temp2_ok=%d\n", temp2_ok);
-		printf("temp2_raw=%u\n", temp2_raw);
-		if (temp2_ok)
-			printf("temp2_mc=%ld\n", nct_vrm_linear11_milli(temp2_raw));
-		printf("temp3_ok=%d\n", temp3_ok);
-		printf("temp3_raw=%u\n", temp3_raw);
-		if (temp3_ok)
-			printf("temp3_mc=%ld\n", nct_vrm_linear11_milli(temp3_raw));
+	if (job.temps) {
+		printf("temp2_ok=%d\n", job.temp2_ok);
+		printf("temp2_raw=%u\n", job.temp2_raw);
+		if (job.temp2_ok)
+			printf("temp2_mc=%ld\n", nct_vrm_linear11_milli(job.temp2_raw));
+		printf("temp3_ok=%d\n", job.temp3_ok);
+		printf("temp3_raw=%u\n", job.temp3_raw);
+		if (job.temp3_ok)
+			printf("temp3_mc=%ld\n", nct_vrm_linear11_milli(job.temp3_raw));
 	}
 	return 0;
 }

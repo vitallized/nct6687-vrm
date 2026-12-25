@@ -25,13 +25,13 @@ module_param(vrm_addr, int, 0444);
 MODULE_PARM_DESC(vrm_addr, "PMBus 8-bit write address (default 0xC0)");
 
 /* Bits (see nct6687_vrm_mailbox.h): 1 = port I/O without the 0x80 pause;
- * 2, 4, 8, 16 = mailbox shortcuts (keep ctrl, keep proto/addr, no CLEAR
- * pulse, one-write START), which turn themselves off after one failed
- * sample. 0 is the access pattern of every earlier release.
+ * 2 to 128 = mailbox shortcuts (keep ctrl, keep proto/addr, no CLEAR pulse,
+ * one-write START, no status write, one-access START check, no clearing between
+ * refreshes), which turn themselves off after one failed sample. 0 is the access pattern of every earlier release.
  */
 static int vrm_fast;
 module_param(vrm_fast, int, 0444);
-MODULE_PARM_DESC(vrm_fast, "eSIO access bits: 1 no port pause, 2 keep ctrl, 4 keep proto/addr, 8 no CLEAR pulse, 16 one-write START (default 0)");
+MODULE_PARM_DESC(vrm_fast, "eSIO access bits: 1 no port pause, 2 keep ctrl, 4 keep proto/addr, 8 no CLEAR pulse, 16 one-write START, 32 no status write, 64 one-access START check, 128 no clearing between refreshes (default 0)");
 
 /* Trial (2026-11-09): leave the SMBus master's port (0x61) and speed (0x62)
  * as the firmware set them, as HWiNFO 8.55 does, when port 0 is already
@@ -118,15 +118,10 @@ static bool nct_vrm_claim_demand(struct nct6687_data* data)
     return xchg(&data->vrm_demand, false);
 }
 
-static bool nct_vrm_claim_full(struct nct6687_data* data)
-{
-    return xchg(&data->vrm_demand_full, false);
-}
-
 static unsigned nct_vrm_fast_mode(void)
 {
-    /* NOPAUSE | KEEP_CTRL | KEEP_SETUP | NO_CLEAR | ONE_START; the mailbox header comes later. */
-    return (unsigned)vrm_fast & 0x1fu;
+    /* Every NCT_VRM_FAST_* bit; the mailbox header comes later. */
+    return (unsigned)vrm_fast & 0xffu;
 }
 
 static bool nct_vrm_mux_keep_fw(void)
@@ -142,6 +137,12 @@ static unsigned long nct_vrm_eff_tau_ms(void)
 static void nct_vrm_warn_shortcuts(unsigned bits)
 {
     pr_warn("VRM sample failed with vrm_fast shortcuts 0x%x; they stay off until reload\n", bits);
+}
+
+static void nct_vrm_warn_open_poll(u8 quick, u8 real)
+{
+    pr_info("VRM one-access START check does not follow this EC (read 0x%02x, really 0x%02x); off until reload\n",
+        quick, real);
 }
 
 static void nct_vrm_note_unpublished(int metric, long val)
@@ -204,12 +205,23 @@ static void nct_vrm_warn_fail(const struct nct_vrm_fail_note* n)
 static DEFINE_MUTEX(nct_vrm_session_lock);
 /* The firmware's 0x61/0x62 have been logged since load. Session lock. */
 static bool nct_vrm_mux_logged;
+/* When the last full sample started, and how long full samples take: the
+ * prefetch's own estimate is pulled down by lite ones, which take a third as
+ * long. Session lock.
+ */
+static unsigned long nct_vrm_full_ms;
+static unsigned long nct_vrm_full_took_ms;
 
 /* What a sysfs read is allowed to see. Published once, at the end of a
  * refresh, so a reader never waits on the mailbox and never tears a rail.
  */
 struct nct_vrm_snap {
     struct nct_vrm_rail rail[2];
+    /* The CPU rail as the last full sample read it. Everything but vrm_cpu
+     * shows these, so its POUT and PIN are always from one sample, also when
+     * lite samples moved rail[0] on.
+     */
+    long cpu_full[NCT_VRM_NMETRIC];
     bool ctrl_valid;
     bool ctrl_hist_init;
     long ctrl_mc;
@@ -240,6 +252,8 @@ static DECLARE_WORK(nct_vrm_now_work, nct_vrm_now_work_fn);
 static DECLARE_DELAYED_WORK(nct_vrm_prefetch_work, nct_vrm_prefetch_work_fn);
 static DECLARE_WORK(nct_vrm_sensor_work, nct_vrm_sensor_work_fn);
 
+/* nct6687_temp_label[2] is "VRM MOS" → hwmon temp3. */
+#define NCT_VRM_MOS_CH 2
 static bool nct_vrm_mos_ok;
 /* Background (fan/temp reads) keeps VRM sampling at 1 Hz only while a VRM
  * attribute was read this recently. A fan daemon or desktop widget that
@@ -248,10 +262,91 @@ static bool nct_vrm_mos_ok;
 #define NCT_VRM_BG_HOLD_MS 10000UL
 static unsigned long nct_vrm_last_demand_ms;
 
-static void nct_vrm_publish_snap(struct nct6687_data* data, bool stamped)
+/* When a kind of reader last came by, and the gap between its last two passes,
+ * so that what only it needs can be read just before its next one.
+ */
+struct nct_vrm_visits {
+    unsigned long last_ms;
+    unsigned long gap_ms;
+};
+static struct nct_vrm_visits nct_vrm_stock_visits; /* fans, temperatures, voltages */
+static struct nct_vrm_visits nct_vrm_full_visits; /* VRM values other than vrm_cpu */
+/* A first pass, or one after a longer break, is taken for a 1 Hz reader. */
+#define NCT_VRM_VISIT_MAX_MS 60000UL
+#define NCT_VRM_VISIT_GUESS_MS 1000UL
+
+static void nct_vrm_visit(struct nct_vrm_visits* v, unsigned long now_ms)
+{
+    unsigned long last = READ_ONCE(v->last_ms);
+    unsigned long gap = now_ms - last;
+
+    /* One pass reads dozens of channels; only the first one closes a gap. */
+    if (now_ms > last + NCT_VRM_PREFETCH_BURST_MS)
+        WRITE_ONCE(v->gap_ms, last && gap <= NCT_VRM_VISIT_MAX_MS ? gap : NCT_VRM_VISIT_GUESS_MS);
+    WRITE_ONCE(v->last_ms, now_ms ? now_ms : 1);
+}
+
+/* This reader is due within lead_ms, and is still around: it has not missed two
+ * passes. Two readers of one kind make short gaps, so allow at least the time
+ * a 1 Hz reader would get.
+ */
+static bool nct_vrm_visit_ahead(const struct nct_vrm_visits* v, unsigned long lead_ms)
+{
+    unsigned long last = READ_ONCE(v->last_ms), gap = READ_ONCE(v->gap_ms);
+    unsigned long now = nct_vrm_mono_ms();
+    unsigned long gone = 2 * (gap > NCT_VRM_VISIT_GUESS_MS ? gap : NCT_VRM_VISIT_GUESS_MS);
+
+    return last && now + lead_ms >= last + gap && now < last + gone;
+}
+
+static bool nct_vrm_recent(unsigned long last_ms)
+{
+    return last_ms && nct_vrm_mono_ms() - last_ms <= NCT_VRM_BG_HOLD_MS;
+}
+
+/* When each stock channel was last read. A scan skips what nobody has read for
+ * a minute: sensors.d can hide a channel, and each costs up to 48 us.
+ */
+#define NCT_STOCK_CHANNELS 16
+static unsigned long nct_stock_seen_ms[4][NCT_STOCK_CHANNELS];
+/* A single channel to read, for one that no scan has kept fresh. update_lock. */
+static unsigned long* nct_stock_only;
+
+static unsigned long* nct_stock_seen(enum hwmon_sensor_types type, int channel)
+{
+    int kind = type == hwmon_temp ? 0 : type == hwmon_in ? 1 : type == hwmon_fan ? 2 : 3;
+
+    return &nct_stock_seen_ms[kind][channel & (NCT_STOCK_CHANNELS - 1)];
+}
+
+static bool nct_stock_fresh(const unsigned long* seen, unsigned long now_ms)
+{
+    unsigned long at = READ_ONCE(*seen);
+
+    return at && now_ms - at <= NCT_VRM_VISIT_MAX_MS;
+}
+
+/* The stock update loops ask this for each channel. update_lock held. */
+static bool nct6687_channel_wanted(struct nct6687_data* data, enum hwmon_sensor_types type,
+    int channel)
+{
+    unsigned long* seen = nct_stock_seen(type, channel);
+
+    if (nct_stock_only)
+        return seen == nct_stock_only;
+    /* The first scan after probe or resume reads everything. temp3 feeds the
+     * driver's own low and high.
+     */
+    return !data->valid || nct_stock_fresh(seen, nct_vrm_mono_ms()) ||
+        (type == hwmon_temp && channel == NCT_VRM_MOS_CH && nct_vrm_mos_ok);
+}
+
+static void nct_vrm_publish_snap(struct nct6687_data* data, enum nct_vrm_sample_res res)
 {
     spin_lock(&nct_vrm_snap_lock);
     memcpy(nct_vrm_snap.rail, data->vrm_rail, sizeof(nct_vrm_snap.rail));
+    if (res == NCT_VRM_SAMPLE_FULL)
+        memcpy(nct_vrm_snap.cpu_full, data->vrm_rail[0].val, sizeof(nct_vrm_snap.cpu_full));
     nct_vrm_snap.ctrl_valid = data->vrm_ctrl_valid;
     nct_vrm_snap.ctrl_hist_init = data->vrm_ctrl_hist_init;
     nct_vrm_snap.ctrl_mc = data->vrm_ctrl_mc;
@@ -264,7 +359,7 @@ static void nct_vrm_publish_snap(struct nct6687_data* data, bool stamped)
     nct_vrm_snap.mos_hist_init = data->vrm_mos_hist_init;
     nct_vrm_snap.mos_min = data->vrm_mos_min;
     nct_vrm_snap.mos_max = data->vrm_mos_max;
-    if (stamped)
+    if (res != NCT_VRM_SAMPLE_NONE)
         nct_vrm_snap.sample_ns = ktime_get_ns();
     else if (!data->vrm_rail[0].valid)
         nct_vrm_snap.sample_ns = 0;
@@ -314,7 +409,7 @@ static bool nct_vrm_snap_read_cpu_full(long out[NCT_VRM_NMETRIC])
     spin_lock(&nct_vrm_snap_lock);
     valid = nct_vrm_snap.rail[0].valid;
     if (valid)
-        memcpy(out, nct_vrm_snap.rail[0].val, sizeof(nct_vrm_snap.rail[0].val));
+        memcpy(out, nct_vrm_snap.cpu_full, sizeof(nct_vrm_snap.cpu_full));
     spin_unlock(&nct_vrm_snap_lock);
     return valid;
 }
@@ -365,11 +460,9 @@ static void nct_vrm_suspend(struct nct6687_data* data)
 
 static void nct_vrm_resume(struct nct6687_data* data)
 {
-    if (READ_ONCE(nct_vrm_work_data)) {
-        /* Force a fresh 1 Hz stock + EC page-0x08 scan after resume. */
-        WRITE_ONCE(data->valid, false);
+    /* nct6687_resume just cleared data->valid, so this scan is due. */
+    if (READ_ONCE(nct_vrm_work_data))
         schedule_work(&nct_vrm_sensor_work);
-    }
     if (!data->vrm_enabled)
         return;
     mutex_lock(&nct_vrm_session_lock);
@@ -379,17 +472,18 @@ static void nct_vrm_resume(struct nct6687_data* data)
     data->vrm_rail[1].valid = false;
     data->vrm_ctrl_valid = false;
     data->vrm_last_updated = 0;
-    data->vrm_last_read = 0;
     data->vrm_full_at = 0;
     data->vrm_fail_count = 0;
     nct_vrm_eff_reset(&data->vrm_eff_init);
     data->vrm_eff_n = 0;
-    nct_vrm_publish_snap(data, false);
+    nct_vrm_publish_snap(data, NCT_VRM_SAMPLE_NONE);
     mutex_unlock(&nct_vrm_session_lock);
     spin_lock(&nct_vrm_prefetch_lock);
+    /* Keep the learned interval, so the same reader locks on its second read. */
     nct_vrm_prefetch_state.expect = false;
     nct_vrm_prefetch_state.burst_open = false;
-    nct_vrm_prefetch_state.have_burst = false;
+    nct_vrm_prefetch_state.stable = 0;
+    nct_vrm_prefetch_state.seen_n = 0;
     spin_unlock(&nct_vrm_prefetch_lock);
     if (READ_ONCE(nct_vrm_last_demand_ms) && READ_ONCE(nct_vrm_work_data)) {
         WRITE_ONCE(data->vrm_demand, true);
@@ -397,42 +491,34 @@ static void nct_vrm_resume(struct nct6687_data* data)
     }
 }
 
-/* Timer plus a highpri queue still lands late. Start this much sooner than
- * the 40 ms margin so the sample is done before the next poll, then the
- * early-arrival correction pulls a prompt timer back in.
- */
-#define NCT_VRM_PREFETCH_SLACK_MS 80UL
-
 static bool nct_vrm_prefetch_busy(void)
 {
-    return delayed_work_pending(&nct_vrm_prefetch_work) ||
-        work_busy(&nct_vrm_prefetch_work.work);
+    return work_busy(&nct_vrm_prefetch_work.work);
 }
 
-/* chain: the prefetch that just ran arms the next one interval - duration
- * after it finished, which already keeps its phase. Taking the slack off
- * that too ran the chain every interval - 80 ms: at a 200 ms reader, a
- * sample every ~120 ms, two per read (measured 2026-11-08).
+/* Milliseconds until the armed prefetch starts: 0 if it is running or queued,
+ * ~0UL if none is armed.
  */
-static void nct_vrm_arm_prefetch(unsigned long delay_ms, bool chain)
+static unsigned long nct_vrm_prefetch_timer_ms(void)
 {
-    unsigned long lead = delay_ms;
+    unsigned busy = work_busy(&nct_vrm_prefetch_work.work);
+    unsigned long at = READ_ONCE(nct_vrm_prefetch_work.timer.expires);
+    unsigned long now = jiffies;
 
-    if (!chain && lead > NCT_VRM_PREFETCH_SLACK_MS)
-        lead -= NCT_VRM_PREFETCH_SLACK_MS;
+    if (!busy)
+        return ~0UL;
+    if ((busy & WORK_BUSY_RUNNING) || !time_after(at, now))
+        return 0;
+    return jiffies_to_msecs(at - now);
+}
+
+static void nct_vrm_arm_prefetch(unsigned long lead)
+{
     spin_lock(&nct_vrm_prefetch_lock);
     nct_vrm_prefetch_state.arm_n++;
     nct_vrm_prefetch_state.last_delay_ms = lead;
     spin_unlock(&nct_vrm_prefetch_lock);
     mod_delayed_work(system_highpri_wq, &nct_vrm_prefetch_work, msecs_to_jiffies(lead));
-}
-
-static void nct_vrm_arm_now(void)
-{
-    /* Do not cancel the prefetch timer. A fallback read used to kill the
-     * sample that was about to make the next read fresh.
-     */
-    schedule_work(&nct_vrm_now_work);
 }
 
 /* demand: this read wants the 20 ms floor, not the 1 Hz background rate.
@@ -443,20 +529,20 @@ static void nct_vrm_arm_now(void)
 static void nct_vrm_kick(struct nct6687_data* data, bool demand, bool full)
 {
     struct nct_vrm_prefetch_plan plan;
-    unsigned long now_ms, age_ms;
+    unsigned long now_ms, age_ms, timer_ms, lead = 0;
     ktime_t now;
 
     if (!READ_ONCE(nct_vrm_work_data))
         return;
     if (!demand) {
-        unsigned long last = READ_ONCE(nct_vrm_last_demand_ms);
-
-        if (!last || nct_vrm_mono_ms() - last > NCT_VRM_BG_HOLD_MS)
+        if (!nct_vrm_recent(READ_ONCE(nct_vrm_last_demand_ms)))
             return;
         /* 1 Hz background only when no prefetch is already waiting.
          * Never the delayed work: that timer belongs to the hit path.
+         * A pass over the stock channels lands here once per channel, so
+         * do not wake a worker that would only find the sample young.
          */
-        if (!nct_vrm_prefetch_busy())
+        if (!nct_vrm_prefetch_busy() && nct_vrm_sample_age_ms() >= 1000)
             schedule_work(&nct_vrm_now_work);
         return;
     }
@@ -464,81 +550,47 @@ static void nct_vrm_kick(struct nct6687_data* data, bool demand, bool full)
     now_ms = (unsigned long)ktime_to_ms(now);
     WRITE_ONCE(nct_vrm_last_demand_ms, now_ms ? now_ms : 1);
     if (full)
-        WRITE_ONCE(data->vrm_demand_full, true);
-    WRITE_ONCE(data->vrm_demand, true);
+        nct_vrm_visit(&nct_vrm_full_visits, now_ms);
     age_ms = nct_vrm_sample_age_ms_at(now);
+    timer_ms = nct_vrm_prefetch_timer_ms();
     spin_lock(&nct_vrm_prefetch_lock);
-    plan = nct_vrm_prefetch_note(&nct_vrm_prefetch_state, now_ms, age_ms, 20);
-    if (plan.delay_ms)
+    plan = nct_vrm_prefetch_note(&nct_vrm_prefetch_state, now_ms, age_ms, timer_ms, 20);
+    if (plan.delay_ms) {
         nct_vrm_prefetch_expect(&nct_vrm_prefetch_state);
+        lead = nct_vrm_prefetch_lead_ms(&nct_vrm_prefetch_state, plan.delay_ms,
+            plan.act == NCT_VRM_PREFETCH_NOW);
+    }
     spin_unlock(&nct_vrm_prefetch_lock);
-    if (plan.act == NCT_VRM_PREFETCH_NONE)
-        return;
-    /* A fallback read used to mod_delayed_work the timer that was about
-     * to publish, which pushed it past this poll forever. Leave it.
-     */
-    if (plan.act != NCT_VRM_PREFETCH_LATER && nct_vrm_prefetch_busy())
-        return;
-    if (plan.delay_ms)
-        nct_vrm_arm_prefetch(plan.delay_ms, false);
-    if (plan.act != NCT_VRM_PREFETCH_LATER)
-        nct_vrm_arm_now();
+    if (lead)
+        nct_vrm_arm_prefetch(lead);
+    /* Never cancels the prefetch: it is a different work item. */
+    if (plan.act == NCT_VRM_PREFETCH_NOW) {
+        WRITE_ONCE(data->vrm_demand, true);
+        schedule_work(&nct_vrm_now_work);
+    }
 }
 
 static bool nct_vrm_mos_present(void);
-static void nct_vrm_note_mos(struct nct6687_data* data);
 
+/* Probe. nct6687_data is fresh from devm_kzalloc, so only what is not zero is
+ * set here; the statics outlive a driver unbind and are cleared.
+ */
 static void nct_vrm_data_reset(struct nct6687_data* data, bool enabled)
 {
     data->vrm_enabled = enabled;
-    data->vrm_demand = false;
-    data->vrm_demand_full = false;
-    data->vrm_full_at = 0;
-    data->vrm_full_asked_at = 0;
-    nct_vrm_last_demand_ms = 0;
-    data->vrm_last_updated = 0;
-    data->vrm_last_read = 0;
-    nct_vrm_eff_reset(&data->vrm_eff_init);
-    data->vrm_eff_pout_uw = 0;
-    data->vrm_eff_n = 0;
-    data->vrm_eff_pin_uw = 0;
-    data->vrm_eff_at_ms = 0;
-    data->vrm_read_gap = 0;
-    data->vrm_fail_count = 0;
-    data->vrm_gt_fails = 0;
-    data->vrm_gt_fail_at = 0;
-    data->vrm_mux_hold = false;
-    data->vrm_mux_cfg = 0;
-    data->vrm_mux_baud = 0;
-    data->vrm_mux_kept = false;
-    data->vrm_mux_seen = false;
-    data->vrm_mux_seen_cfg = 0;
-    data->vrm_mux_seen_baud = 0;
-    nct_vrm_mux_logged = false;
     data->vrm_smbus_page = -1;
-    data->vrm_vout_mode_valid[0] = false;
-    data->vrm_vout_mode_valid[1] = false;
-    memset(data->vrm_rail, 0, sizeof(data->vrm_rail));
-    data->vrm_mos_hist_init = false;
-    data->vrm_mos_read_at = 0;
-    data->vrm_mos_min = 0;
-    data->vrm_mos_max = 0;
-    data->vrm_ctrl_valid = false;
-    data->vrm_ctrl_hist_init = false;
-    data->vrm_ctrl_mc = 0;
-    data->vrm_ctrl_min = 0;
-    data->vrm_ctrl_max = 0;
     data->ec08_enabled = nct_ec08_should_enable();
-    data->ec08_sa_valid = false;
-    data->ec08_sa_mv = 0;
-    data->ec08_flow_valid = false;
-    data->ec08_flow_ml_min = 0;
     nct_vrm_mos_ok = nct_vrm_mos_present();
-    nct_vrm_publish_snap(data, false);
-    if (enabled && data->valid) {
-        nct_vrm_note_mos(data);
-        WRITE_ONCE(data->vrm_mos_read_at, READ_ONCE(data->last_updated));
-    }
+    memset(nct_stock_seen_ms, 0, sizeof(nct_stock_seen_ms));
+    nct_vrm_mux_logged = false;
+    nct_vrm_last_demand_ms = 0;
+    nct_vrm_stock_visits = (struct nct_vrm_visits){ 0 };
+    nct_vrm_full_visits = (struct nct_vrm_visits){ 0 };
+    nct_vrm_full_ms = 0;
+    nct_vrm_full_took_ms = 0;
+    spin_lock(&nct_vrm_snap_lock);
+    nct_vrm_snap = (struct nct_vrm_snap){ 0 };
+    spin_unlock(&nct_vrm_snap_lock);
     spin_lock(&nct_vrm_prefetch_lock);
     nct_vrm_prefetch_state = (struct nct_vrm_prefetch){ 0 };
     spin_unlock(&nct_vrm_prefetch_lock);
@@ -548,10 +600,9 @@ static void nct_vrm_data_reset(struct nct6687_data* data, bool enabled)
     nct_vrm_start_first_us = 0;
 }
 
-/* nct6687_temp_label[2] is "VRM MOS" → hwmon temp3. r257 stores only the
- * current reading; min/max here are software hist so sensors prints low/high.
+/* VRM MOS: r257 stores only the current reading; min/max here are software hist
+ * so sensors prints low/high.
  */
-#define NCT_VRM_MOS_CH 2
 #define NCT_VRM_MOS_NR 100
 #define NCT_VRM_CTRL_NR 101
 #define NCT_VRM_FULL_NR 102
@@ -583,90 +634,61 @@ static void nct_vrm_note_mos(struct nct6687_data* data)
     spin_unlock(&nct_vrm_snap_lock);
 }
 
-/* Two registers, same decode as nct6687_update_temperatures. Not the full scan. */
-static void nct_vrm_sample_mos(struct nct6687_data* data)
+/* Is the coming sample for a reader of more than vrm_cpu? A timed one is if
+ * that reader is due before the next timed one is done. One started by a read
+ * is if such a reader came since the last full sample. Session lock held.
+ */
+static bool nct_vrm_full_wanted(bool timed)
 {
-    unsigned long now, hold;
-    u16 whole, frac;
+    unsigned long lead = 0;
 
-    if (!nct_vrm_mos_ok)
-        return;
-    now = jiffies;
-    hold = msecs_to_jiffies(20);
-    if (!hold)
-        hold = 1;
-    if (READ_ONCE(data->vrm_mos_hist_init) &&
-        time_before(now, READ_ONCE(data->vrm_mos_read_at) + hold))
-        return;
-    /* One EC_io_lock for both bytes. Two nct6687_read calls drop it between them. */
-    nct6687_read_pair(data, NCT6687_REG_TEMP(NCT_VRM_MOS_CH), &whole, &frac);
-    WRITE_ONCE(data->temperature[NCT_VRM_MOS_CH], nct_vrm_mos_milli(whole, frac));
-    WRITE_ONCE(data->vrm_mos_read_at, now);
-    nct_vrm_note_mos(data);
+    if (timed) {
+        spin_lock(&nct_vrm_prefetch_lock);
+        if (nct_vrm_prefetch_state.stable)
+            /* The next one also starts late: 53 ms at the 95th percentile
+             * under load (2026-12-24), so leave it the whole slack.
+             */
+            lead = nct_vrm_prefetch_state.interval_ms + NCT_VRM_PREFETCH_SLACK_MS +
+                max(nct_vrm_full_took_ms, NCT_VRM_PREFETCH_DEFAULT_DUR_MS);
+        spin_unlock(&nct_vrm_prefetch_lock);
+        if (lead)
+            return nct_vrm_visit_ahead(&nct_vrm_full_visits, lead);
+    }
+    return READ_ONCE(nct_vrm_full_visits.last_ms) >= nct_vrm_full_ms;
 }
 
-/* Caller holds nct_vrm_session_lock until nct_vrm_session_leave.
- * Only full demand samples refresh the thermistor here; lite vrm_cpu ticks
- * and skipped/failed sessions leave it to the 1 Hz sensor scan.
+/* One refresh, then publish. demand: a reader or its prefetch timer wants it
+ * (20 ms floor); otherwise 1 Hz, unless a read raised vrm_demand meanwhile.
+ * True only when this call's EC sample ran and succeeded cleanly.
  */
-static void nct_vrm_session_enter(struct nct6687_data* data, bool demand, bool force_floor,
-    enum nct_vrm_sample_res* res)
+static bool nct_vrm_refresh(struct nct6687_data* data, bool demand)
 {
-    unsigned long floor;
-    bool want_demand;
-    enum nct_vrm_sample_res r;
+    unsigned long floor = msecs_to_jiffies(20);
+    unsigned long start_ms;
+    enum nct_vrm_sample_res res;
 
     mutex_lock(&nct_vrm_session_lock);
-    want_demand = demand || READ_ONCE(data->vrm_demand);
     if (demand)
-        data->vrm_demand = true;
-    floor = msecs_to_jiffies(20);
-    if (!floor)
-        floor = 1;
-    r = nct_vrm_demand_session(data, HZ, floor, (u8)(vrm_addr & 0xff), vrm_vout_exp,
-        vrm_gt, force_floor);
-    if (r == NCT_VRM_SAMPLE_FULL && want_demand &&
-        time_after(jiffies, READ_ONCE(data->last_updated)))
-        nct_vrm_sample_mos(data);
+        WRITE_ONCE(data->vrm_demand, true);
+    data->vrm_want_full = nct_vrm_full_wanted(demand);
+    start_ms = nct_vrm_mono_ms();
+    res = nct_vrm_demand_session(data, HZ, floor ? floor : 1, (u8)(vrm_addr & 0xff),
+        vrm_vout_exp, vrm_gt);
+    if (res == NCT_VRM_SAMPLE_FULL) {
+        nct_vrm_full_ms = start_ms;
+        nct_vrm_full_took_ms = nct_vrm_mono_ms() - start_ms;
+    }
     if (data->vrm_mux_seen && !nct_vrm_mux_logged) {
         nct_vrm_mux_logged = true;
         pr_info("VRM eSIO SMBus master as the firmware left it: port/cfg 0x61=0x%02x speed 0x62=0x%02x; %s\n",
             data->vrm_mux_seen_cfg, data->vrm_mux_seen_baud,
             data->vrm_mux_kept ? "left as is (vrm_mux_keep)" : "forced to port 0, speed 0x03 for each refresh");
     }
-    *res = r;
-}
-
-static void nct_vrm_session_leave(struct nct6687_data* data, bool sampled)
-{
-    nct_vrm_publish_snap(data, sampled);
-    if (sampled)
+    nct_vrm_publish_snap(data, res);
+    if (res != NCT_VRM_SAMPLE_NONE)
         nct_vrm_busy_note_sample();
     mutex_unlock(&nct_vrm_session_lock);
-}
-
-/* page0, when non-NULL, receives the CPU rail under this lock. -ENODATA if invalid.
- * sampled is true only when this call's EC sample ran and succeeded cleanly.
- */
-static int nct_vrm_locked(struct nct6687_data* data, bool demand, long* page0, bool* sampled,
-    bool force_floor)
-{
-    enum nct_vrm_sample_res res = NCT_VRM_SAMPLE_NONE;
-    bool ok;
-    int rc = 0;
-
-    nct_vrm_session_enter(data, demand, force_floor, &res);
-    if (page0) {
-        if (!data->vrm_rail[0].valid)
-            rc = -ENODATA;
-        else
-            memcpy(page0, data->vrm_rail[0].val, sizeof(data->vrm_rail[0].val));
-    }
-    ok = res != NCT_VRM_SAMPLE_NONE;
-    if (sampled)
-        *sampled = ok;
-    nct_vrm_session_leave(data, ok);
-    return rc;
+    return res != NCT_VRM_SAMPLE_NONE;
 }
 
 /* One sample before the hwmon device is registered, so the first read is
@@ -677,17 +699,16 @@ static void nct_vrm_prime(struct nct6687_data* data)
 {
     if (!data->vrm_enabled)
         return;
-    nct_vrm_locked(data, true, NULL, NULL, false);
-    if (data->vrm_rail[0].valid)
+    if (nct_vrm_refresh(data, true))
         return;
     data->vrm_fail_count = 0;
     data->vrm_gt_fails = 0;
     data->vrm_gt_fail_at = 0;
     data->vrm_last_updated = 0;
-    data->vrm_last_read = 0;
-    data->vrm_demand = false;
-    nct_vrm_publish_snap(data, false);
 }
+
+static bool nct_vrm_scan_allowed(struct nct6687_data* data);
+static void nct_vrm_scan(struct nct6687_data* data);
 
 /* prefetch: this run was the timed one, so chain the next period even if
  * the hit read never re-arms. now-work passes false and arms from the
@@ -696,7 +717,7 @@ static void nct_vrm_prime(struct nct6687_data* data)
 static void nct_vrm_run_sample(bool prefetch)
 {
     struct nct6687_data* data = READ_ONCE(nct_vrm_work_data);
-    unsigned long seq, delay, dur;
+    unsigned long seq, lead, dur, interval;
     bool demanded, sampled;
     ktime_t t0;
 
@@ -713,17 +734,9 @@ static void nct_vrm_run_sample(bool prefetch)
     }
     spin_unlock(&nct_vrm_prefetch_lock);
 
-    /* The read that armed this timer already consumed vrm_demand.
-     * The 1 Hz background gate, and the demand gap rule, both drop a
-     * prefetch: it starts just under 1 s after the kick, and the cache
-     * is one sample younger than that gap. force_floor keeps the 20 ms
-     * floor and the fail backoff, and lets this run publish.
-     */
-    if (prefetch)
-        WRITE_ONCE(data->vrm_demand, true);
-    demanded = READ_ONCE(data->vrm_demand);
+    demanded = prefetch || READ_ONCE(data->vrm_demand);
     t0 = ktime_get();
-    nct_vrm_locked(data, prefetch, NULL, &sampled, prefetch);
+    sampled = nct_vrm_refresh(data, prefetch);
     dur = (unsigned long)ktime_ms_delta(ktime_get(), t0);
     if (!dur)
         dur = 1;
@@ -733,19 +746,37 @@ static void nct_vrm_run_sample(bool prefetch)
         nct_vrm_prefetch_note_duration(&nct_vrm_prefetch_state, dur);
     else if (prefetch)
         nct_vrm_prefetch_state.skip_n++;
-    delay = 0;
-    if (sampled && prefetch)
-        delay = nct_vrm_prefetch_chain_ms(&nct_vrm_prefetch_state, dur);
-    else if (sampled && demanded && nct_vrm_prefetch_state.burst_seq == seq)
-        delay = nct_vrm_prefetch_delay_ms(&nct_vrm_prefetch_state, nct_vrm_mono_ms(), 20);
-    if (delay)
+    /* A chained prefetch already keeps its phase. Taking the slack off that
+     * too ran the chain every interval - 80 ms: at a 200 ms reader, a sample
+     * every ~120 ms, two per read (measured 2026-11-08).
+     */
+    lead = 0;
+    if (sampled && prefetch) {
+        lead = nct_vrm_prefetch_chain_ms(&nct_vrm_prefetch_state, dur);
+    } else if (sampled && demanded && nct_vrm_prefetch_state.burst_seq == seq) {
+        lead = nct_vrm_prefetch_delay_ms(&nct_vrm_prefetch_state, nct_vrm_mono_ms(), 20);
+        lead = nct_vrm_prefetch_lead_ms(&nct_vrm_prefetch_state, lead, false);
+    }
+    if (lead)
         nct_vrm_prefetch_expect(&nct_vrm_prefetch_state);
+    interval = nct_vrm_prefetch_state.interval_ms;
     spin_unlock(&nct_vrm_prefetch_lock);
     /* The prefetch work is running, so it is "busy"; it still has to arm
      * the next period. A now-work must not move a timer the read already set.
      */
-    if (delay && (prefetch || !nct_vrm_prefetch_busy()))
-        nct_vrm_arm_prefetch(delay, sampled && prefetch);
+    if (lead && (prefetch || !nct_vrm_prefetch_busy()))
+        nct_vrm_arm_prefetch(lead);
+    /* Scan the fans and temperatures too when their reader comes back before
+     * the next prefetch, so they are as fresh as the VRM values and need no
+     * worker of their own. Not if update_lock is taken: a fan write holds it
+     * across sleeps, and the next VRM sample must not wait for that.
+     */
+    if (sampled && nct_vrm_scan_allowed(data) &&
+        nct_vrm_visit_ahead(&nct_vrm_stock_visits, interval + NCT_VRM_PREFETCH_BURST_MS) &&
+        mutex_trylock(&data->update_lock)) {
+        nct_vrm_scan(data);
+        mutex_unlock(&data->update_lock);
+    }
 }
 
 static void nct_vrm_now_work_fn(struct work_struct* work)
@@ -768,13 +799,15 @@ static void nct_ec08_update(struct nct6687_data* data)
 {
     u16 hi, lo;
     long sa_mv = 0, flow_ml = 0;
-    bool sa_ok, flow_ok;
+    bool sa_ok, flow_ok = false;
 
     nct6687_read_pair(data, NCT_EC08_REG_CPU_SA, &hi, &lo);
     sa_ok = nct_ec08_decode_sa_mv(hi, lo, &sa_mv);
 
-    nct6687_read_pair(data, NCT_EC08_REG_WATER_FLOW, &hi, &lo);
-    flow_ok = nct_ec08_decode_flow_ml_min(hi, lo, &flow_ml);
+    if (!data->ec08_flow_hidden) {
+        nct6687_read_pair(data, NCT_EC08_REG_WATER_FLOW, &hi, &lo);
+        flow_ok = nct_ec08_decode_flow_ml_min(hi, lo, &flow_ml);
+    }
 
     spin_lock(&nct_vrm_snap_lock);
     data->ec08_sa_valid = sa_ok;
@@ -786,27 +819,80 @@ static void nct_ec08_update(struct nct6687_data* data)
     spin_unlock(&nct_vrm_snap_lock);
 }
 
-/* 1 Hz fan/temp/volt scan. Runs on a worker so a reader never takes
- * EC_io_lock while a PAGE sample holds it. update_lock stays inside this
- * function; the VRM sample does not take it.
+/* Stock scans are at least this far apart. 1 Hz, with an eighth of a second
+ * of slack: a reader that polls every second comes back a few ms less than HZ
+ * after the last scan finished, and a strict HZ sent it away with the old
+ * values every other time. A reader seen to poll every 400 ms or slower gets
+ * one scan per poll, so the limit for it is that 400 ms.
  */
+#define NCT_VRM_SCAN_EVERY (HZ - HZ / 8)
+#define NCT_VRM_SCAN_PER_POLL_MS 400UL
+
+static bool nct_vrm_scan_older_than(struct nct6687_data* data, unsigned long age)
+{
+    return !smp_load_acquire(&data->valid) ||
+        time_after(jiffies, READ_ONCE(data->last_updated) + age);
+}
+
+static bool nct_vrm_scan_allowed(struct nct6687_data* data)
+{
+    return nct_vrm_scan_older_than(data,
+        READ_ONCE(nct_vrm_stock_visits.gap_ms) >= NCT_VRM_SCAN_PER_POLL_MS ?
+            msecs_to_jiffies(NCT_VRM_SCAN_PER_POLL_MS) : NCT_VRM_SCAN_EVERY);
+}
+
+/* Fans, temperatures, voltages and the EC page-0x08 pair. Caller holds
+ * update_lock. Runs on a worker so a reader never takes EC_io_lock while a
+ * PAGE sample holds it.
+ */
+static void nct_vrm_scan(struct nct6687_data* data)
+{
+    nct6687_update_voltage(data);
+    nct6687_update_temperatures(data);
+    nct6687_update_fans(data);
+    if (data->ec08_enabled)
+        nct_ec08_update(data);
+    if (data->vrm_enabled)
+        nct_vrm_note_mos(data);
+    WRITE_ONCE(data->last_updated, jiffies);
+    smp_store_release(&data->valid, true);
+}
+
 static void nct_vrm_refresh_sensors(struct nct6687_data* data)
 {
     mutex_lock(&data->update_lock);
-    if (time_after(jiffies, data->last_updated + HZ) || !data->valid) {
-        nct6687_update_voltage(data);
-        nct6687_update_temperatures(data);
-        nct6687_update_fans(data);
-        if (data->ec08_enabled)
-            nct_ec08_update(data);
-        if (data->vrm_enabled) {
-            nct_vrm_note_mos(data);
-            WRITE_ONCE(data->vrm_mos_read_at, jiffies);
-        }
-        WRITE_ONCE(data->last_updated, jiffies);
-        smp_store_release(&data->valid, true);
-    }
+    if (nct_vrm_scan_allowed(data))
+        nct_vrm_scan(data);
     mutex_unlock(&data->update_lock);
+}
+
+/* For nct6687_read_hwmon: note the read, start what is due, and make sure the
+ * value is one that scans keep fresh. If it is not, read it now. That can wait
+ * for a VRM sample to finish, once a minute at most.
+ */
+static struct nct6687_data* nct6687_update_channel(struct device* dev,
+    enum hwmon_sensor_types type, int channel)
+{
+    struct nct6687_data* data = dev_get_drvdata(dev);
+    unsigned long* seen = nct_stock_seen(type, channel);
+    unsigned long now_ms = nct_vrm_mono_ms();
+    bool fresh = nct_stock_fresh(seen, now_ms);
+
+    WRITE_ONCE(*seen, now_ms ? now_ms : 1);
+    nct6687_update_vrm(data);
+    if (fresh)
+        return data;
+    mutex_lock(&data->update_lock);
+    nct_stock_only = seen;
+    if (type == hwmon_temp)
+        nct6687_update_temperatures(data);
+    else if (type == hwmon_in)
+        nct6687_update_voltage(data);
+    else
+        nct6687_update_fans(data);
+    nct_stock_only = NULL;
+    mutex_unlock(&data->update_lock);
+    return data;
 }
 
 static void nct_vrm_sensor_work_fn(struct work_struct* work)
@@ -823,10 +909,13 @@ static void nct_vrm_schedule_sensors(struct nct6687_data* data)
 {
     if (!READ_ONCE(nct_vrm_work_data))
         return;
-    if (smp_load_acquire(&data->valid) &&
-        !time_after(jiffies, READ_ONCE(data->last_updated) + HZ))
-        return;
-    schedule_work(&nct_vrm_sensor_work);
+    nct_vrm_visit(&nct_vrm_stock_visits, nct_vrm_mono_ms());
+    /* With a prefetch armed, that scans in time for the next pass. Without
+     * one, this read has to start it.
+     */
+    if (nct_vrm_scan_older_than(data, NCT_VRM_SCAN_EVERY) ||
+        (!nct_vrm_prefetch_busy() && nct_vrm_scan_allowed(data)))
+        schedule_work(&nct_vrm_sensor_work);
 }
 
 static void nct6687_update_vrm(struct nct6687_data* data)
@@ -842,6 +931,9 @@ static void nct6687_update_vrm(struct nct6687_data* data)
     nct_vrm_kick(data, false, true);
 }
 
+/* The VRM group is registered only with vrm=1 (splice patch, probe), so none of
+ * its show functions checks vrm_enabled.
+ */
 static ssize_t vrm_cpu_show(struct device* dev, struct device_attribute* attr, char* buf)
 {
     struct nct6687_data* data = dev_get_drvdata(dev);
@@ -852,8 +944,6 @@ static ssize_t vrm_cpu_show(struct device* dev, struct device_attribute* attr, c
     /* Cached PAGE sample. The refresh runs in a workqueue. Do not call
      * nct6687_update_device: that walks every fan, temp, and volt.
      */
-    if (!data->vrm_enabled)
-        return -ENODATA;
     ok = nct_vrm_snap_read_cpu(&vout, &iout, &pout);
     nct_vrm_kick(data, true, false);
     if (!ok)
@@ -869,8 +959,6 @@ static ssize_t vrm_cpu_full_show(struct device* dev, struct device_attribute* at
     bool ok;
 
     (void)attr;
-    if (!data->vrm_enabled)
-        return -ENODATA;
     ok = nct_vrm_snap_read_cpu_full(vals);
     nct_vrm_kick(data, true, true);
     if (!ok)
@@ -952,7 +1040,7 @@ static int nct_vrm_snap_read_chan(const struct nct_vrm_chan* ch, int stat, long*
             if (!r->valid)
                 rc = -ENODATA;
             else
-                *val = r->val[ch->metric];
+                *val = ch->page ? r->val[ch->metric] : nct_vrm_snap.cpu_full[ch->metric];
             break;
         case NCT_VRM_MIN:
             if (!nct_vrm_publish_hist(r->valid, nct_vrm_rail_hist_ready(r, ch->metric)))
@@ -991,8 +1079,6 @@ static ssize_t nct_vrm_show(struct device* dev, struct device_attribute* attr, c
         return sysfs_emit(buf, "%s\n", ch->label);
 
     data = dev_get_drvdata(dev);
-    if (!data->vrm_enabled)
-        return -ENODATA;
 
     /* pwm9, read-only, no _enable. This sensors divides the count by 2
      * and prints "%", so 100% is 200. pwm1–pwm8 are the fan duties.
@@ -1010,12 +1096,10 @@ static ssize_t nct_vrm_show(struct device* dev, struct device_attribute* attr, c
 /* Live age of the published sample. Not a demand read: no kick, no cadence. */
 static ssize_t vrm_sample_age_show(struct device* dev, struct device_attribute* attr, char* buf)
 {
-    struct nct6687_data* data = dev_get_drvdata(dev);
     unsigned long age;
 
+    (void)dev;
     (void)attr;
-    if (!data->vrm_enabled)
-        return -ENODATA;
     age = nct_vrm_sample_age_ms();
     if (age == ULONG_MAX)
         return -ENODATA;
@@ -1028,11 +1112,9 @@ static ssize_t vrm_sample_age_at_read_show(struct device* dev, struct device_att
 {
     unsigned long age;
     bool valid;
-    struct nct6687_data* data = dev_get_drvdata(dev);
 
+    (void)dev;
     (void)attr;
-    if (!data->vrm_enabled)
-        return -ENODATA;
     spin_lock(&nct_vrm_prefetch_lock);
     valid = nct_vrm_prefetch_state.age_at_read_valid;
     age = nct_vrm_prefetch_state.age_at_read_ms;
@@ -1048,12 +1130,10 @@ static ssize_t vrm_prefetch_state_show(struct device* dev, struct device_attribu
     unsigned long interval, dur, dly;
     unsigned stable, arm, run, skip;
     enum nct_vrm_prefetch_act act;
-    struct nct6687_data* data = dev_get_drvdata(dev);
     const char* mode = "learning";
 
+    (void)dev;
     (void)attr;
-    if (!data->vrm_enabled)
-        return -ENODATA;
     spin_lock(&nct_vrm_prefetch_lock);
     act = nct_vrm_prefetch_state.last_act;
     interval = nct_vrm_prefetch_state.interval_ms;
@@ -1075,64 +1155,51 @@ static ssize_t vrm_prefetch_state_show(struct device* dev, struct device_attribu
 /* Cumulative busy ns, then how many refreshes that covers. Not a demand read. */
 static ssize_t vrm_busy_ns_show(struct device* dev, struct device_attribute* attr, char* buf)
 {
-    struct nct6687_data* data = dev_get_drvdata(dev);
-
+    (void)dev;
     (void)attr;
-    if (!data->vrm_enabled)
-        return -ENODATA;
     return sysfs_emit(buf, "%llu %llu\n",
         (unsigned long long)READ_ONCE(nct_vrm_busy_ns),
         (unsigned long long)READ_ONCE(nct_vrm_busy_samples));
 }
 
-#define NCT_VRM_ATTR(_name, _ch, _stat) \
-    static SENSOR_DEVICE_ATTR_2(_name, 0444, nct_vrm_show, NULL, _ch, _stat)
-
-static SENSOR_DEVICE_ATTR_2(vrm_cpu, 0444, vrm_cpu_show, NULL,
-    NCT_VRM_CPU_VOUT, NCT_VRM_INPUT);
-static SENSOR_DEVICE_ATTR_2(vrm_cpu_full, 0444, vrm_cpu_full_show, NULL,
-    NCT_VRM_FULL_NR, NCT_VRM_INPUT);
-static SENSOR_DEVICE_ATTR_2(vrm_sample_age, 0444, vrm_sample_age_show, NULL,
-    NCT_VRM_AGE_NR, NCT_VRM_INPUT);
-static SENSOR_DEVICE_ATTR_2(vrm_sample_age_at_read, 0444, vrm_sample_age_at_read_show, NULL,
-    NCT_VRM_AGE_AT_NR, NCT_VRM_INPUT);
-static SENSOR_DEVICE_ATTR_2(vrm_prefetch_state, 0444, vrm_prefetch_state_show, NULL,
-    NCT_VRM_PREFETCH_STATE_NR, NCT_VRM_INPUT);
-static SENSOR_DEVICE_ATTR_2(vrm_busy_ns, 0444, vrm_busy_ns_show, NULL,
-    NCT_VRM_BUSY_NS_NR, NCT_VRM_INPUT);
-NCT_VRM_ATTR(in20_input, NCT_VRM_CPU_VOUT, NCT_VRM_INPUT);
-NCT_VRM_ATTR(in20_label, NCT_VRM_CPU_VOUT, NCT_VRM_LABEL);
-NCT_VRM_ATTR(in20_min, NCT_VRM_CPU_VOUT, NCT_VRM_MIN);
-NCT_VRM_ATTR(in20_max, NCT_VRM_CPU_VOUT, NCT_VRM_MAX);
-NCT_VRM_ATTR(in21_input, NCT_VRM_CPU_VIN, NCT_VRM_INPUT);
-NCT_VRM_ATTR(in21_label, NCT_VRM_CPU_VIN, NCT_VRM_LABEL);
-NCT_VRM_ATTR(in21_min, NCT_VRM_CPU_VIN, NCT_VRM_MIN);
-NCT_VRM_ATTR(in21_max, NCT_VRM_CPU_VIN, NCT_VRM_MAX);
-NCT_VRM_ATTR(curr1_input, NCT_VRM_CPU_IOUT, NCT_VRM_INPUT);
-NCT_VRM_ATTR(curr1_label, NCT_VRM_CPU_IOUT, NCT_VRM_LABEL);
-NCT_VRM_ATTR(curr1_min, NCT_VRM_CPU_IOUT, NCT_VRM_MIN);
-NCT_VRM_ATTR(curr1_max, NCT_VRM_CPU_IOUT, NCT_VRM_MAX);
-NCT_VRM_ATTR(curr3_input, NCT_VRM_CPU_IIN, NCT_VRM_INPUT);
-NCT_VRM_ATTR(curr3_label, NCT_VRM_CPU_IIN, NCT_VRM_LABEL);
-NCT_VRM_ATTR(curr3_min, NCT_VRM_CPU_IIN, NCT_VRM_MIN);
-NCT_VRM_ATTR(curr3_max, NCT_VRM_CPU_IIN, NCT_VRM_MAX);
-NCT_VRM_ATTR(power1_input, NCT_VRM_CPU_POUT, NCT_VRM_INPUT);
-NCT_VRM_ATTR(power1_label, NCT_VRM_CPU_POUT, NCT_VRM_LABEL);
-/* input_lowest/highest: sensors prints those before power min/max, and
- * power min/max print max-then-min. There is no power "low" label.
+#define NCT_VRM_ATTR(_name, _show, _ch, _stat) \
+    static SENSOR_DEVICE_ATTR_2(_name, 0444, _show, NULL, _ch, _stat)
+/* One hwmon channel: input, label, low, high. The low and high suffixes differ
+ * for power: sensors prints input_lowest and input_highest before power min and
+ * max, prints those two max-then-min, and has no power "low" label.
  */
-NCT_VRM_ATTR(power1_input_lowest, NCT_VRM_CPU_POUT, NCT_VRM_MIN);
-NCT_VRM_ATTR(power1_input_highest, NCT_VRM_CPU_POUT, NCT_VRM_MAX);
-NCT_VRM_ATTR(power3_input, NCT_VRM_CPU_PIN, NCT_VRM_INPUT);
-NCT_VRM_ATTR(power3_label, NCT_VRM_CPU_PIN, NCT_VRM_LABEL);
-NCT_VRM_ATTR(power3_input_lowest, NCT_VRM_CPU_PIN, NCT_VRM_MIN);
-NCT_VRM_ATTR(power3_input_highest, NCT_VRM_CPU_PIN, NCT_VRM_MAX);
-NCT_VRM_ATTR(pwm9, NCT_VRM_CPU_EFF, NCT_VRM_INPUT);
-NCT_VRM_ATTR(pwm9_label, NCT_VRM_CPU_EFF, NCT_VRM_LABEL);
-NCT_VRM_ATTR(temp20_input, NCT_VRM_CPU_TEMP, NCT_VRM_INPUT);
-NCT_VRM_ATTR(temp20_label, NCT_VRM_CPU_TEMP, NCT_VRM_LABEL);
-NCT_VRM_ATTR(temp20_min, NCT_VRM_CPU_TEMP, NCT_VRM_MIN);
-NCT_VRM_ATTR(temp20_max, NCT_VRM_CPU_TEMP, NCT_VRM_MAX);
+#define NCT_VRM_CHAN(_p, _show, _ch, _lo, _hi) \
+    NCT_VRM_ATTR(_p##_input, _show, _ch, NCT_VRM_INPUT); \
+    NCT_VRM_ATTR(_p##_label, _show, _ch, NCT_VRM_LABEL); \
+    NCT_VRM_ATTR(_p##_##_lo, _show, _ch, NCT_VRM_MIN); \
+    NCT_VRM_ATTR(_p##_##_hi, _show, _ch, NCT_VRM_MAX)
+#define NCT_VRM_PTR(_name) &sensor_dev_attr_##_name.dev_attr.attr
+#define NCT_VRM_CHAN_PTRS(_p, _lo, _hi) \
+    NCT_VRM_PTR(_p##_input), NCT_VRM_PTR(_p##_label), \
+        NCT_VRM_PTR(_p##_##_lo), NCT_VRM_PTR(_p##_##_hi)
+
+NCT_VRM_ATTR(vrm_cpu, vrm_cpu_show, NCT_VRM_CPU_VOUT, NCT_VRM_INPUT);
+NCT_VRM_ATTR(vrm_cpu_full, vrm_cpu_full_show, NCT_VRM_FULL_NR, NCT_VRM_INPUT);
+NCT_VRM_ATTR(vrm_sample_age, vrm_sample_age_show, NCT_VRM_AGE_NR, NCT_VRM_INPUT);
+NCT_VRM_ATTR(vrm_sample_age_at_read, vrm_sample_age_at_read_show, NCT_VRM_AGE_AT_NR, NCT_VRM_INPUT);
+NCT_VRM_ATTR(vrm_prefetch_state, vrm_prefetch_state_show, NCT_VRM_PREFETCH_STATE_NR, NCT_VRM_INPUT);
+NCT_VRM_ATTR(vrm_busy_ns, vrm_busy_ns_show, NCT_VRM_BUSY_NS_NR, NCT_VRM_INPUT);
+NCT_VRM_CHAN(in20, nct_vrm_show, NCT_VRM_CPU_VOUT, min, max);
+NCT_VRM_CHAN(in21, nct_vrm_show, NCT_VRM_CPU_VIN, min, max);
+NCT_VRM_CHAN(curr1, nct_vrm_show, NCT_VRM_CPU_IOUT, min, max);
+NCT_VRM_CHAN(curr3, nct_vrm_show, NCT_VRM_CPU_IIN, min, max);
+NCT_VRM_CHAN(power1, nct_vrm_show, NCT_VRM_CPU_POUT, input_lowest, input_highest);
+NCT_VRM_CHAN(power3, nct_vrm_show, NCT_VRM_CPU_PIN, input_lowest, input_highest);
+NCT_VRM_ATTR(pwm9, nct_vrm_show, NCT_VRM_CPU_EFF, NCT_VRM_INPUT);
+NCT_VRM_ATTR(pwm9_label, nct_vrm_show, NCT_VRM_CPU_EFF, NCT_VRM_LABEL);
+NCT_VRM_CHAN(temp20, nct_vrm_show, NCT_VRM_CPU_TEMP, min, max);
+NCT_VRM_CHAN(in22, nct_vrm_show, NCT_VRM_GT_VOUT, min, max);
+NCT_VRM_CHAN(in23, nct_vrm_show, NCT_VRM_GT_VIN, min, max);
+NCT_VRM_CHAN(curr2, nct_vrm_show, NCT_VRM_GT_IOUT, min, max);
+NCT_VRM_CHAN(curr4, nct_vrm_show, NCT_VRM_GT_IIN, min, max);
+NCT_VRM_CHAN(power2, nct_vrm_show, NCT_VRM_GT_POUT, input_lowest, input_highest);
+NCT_VRM_CHAN(power4, nct_vrm_show, NCT_VRM_GT_PIN, input_lowest, input_highest);
+NCT_VRM_CHAN(temp21, nct_vrm_show, NCT_VRM_GT_TEMP, min, max);
 
 static int nct_vrm_snap_read_ctrl(int stat, long* val)
 {
@@ -1172,8 +1239,6 @@ static ssize_t nct_vrm_ctrl_show(struct device* dev, struct device_attribute* at
         return sysfs_emit(buf, "VRM CONTROLLER\n");
 
     data = dev_get_drvdata(dev);
-    if (!data->vrm_enabled)
-        return -ENODATA;
     rc = nct_vrm_snap_read_ctrl(sattr->index, &val);
     nct_vrm_kick(data, true, true);
     if (rc)
@@ -1181,42 +1246,7 @@ static ssize_t nct_vrm_ctrl_show(struct device* dev, struct device_attribute* at
     return sysfs_emit(buf, "%ld\n", val);
 }
 
-static SENSOR_DEVICE_ATTR_2(temp22_input, 0444, nct_vrm_ctrl_show, NULL,
-    NCT_VRM_CTRL_NR, NCT_VRM_INPUT);
-static SENSOR_DEVICE_ATTR_2(temp22_label, 0444, nct_vrm_ctrl_show, NULL,
-    NCT_VRM_CTRL_NR, NCT_VRM_LABEL);
-static SENSOR_DEVICE_ATTR_2(temp22_min, 0444, nct_vrm_ctrl_show, NULL,
-    NCT_VRM_CTRL_NR, NCT_VRM_MIN);
-static SENSOR_DEVICE_ATTR_2(temp22_max, 0444, nct_vrm_ctrl_show, NULL,
-    NCT_VRM_CTRL_NR, NCT_VRM_MAX);
-NCT_VRM_ATTR(in22_input, NCT_VRM_GT_VOUT, NCT_VRM_INPUT);
-NCT_VRM_ATTR(in22_label, NCT_VRM_GT_VOUT, NCT_VRM_LABEL);
-NCT_VRM_ATTR(in22_min, NCT_VRM_GT_VOUT, NCT_VRM_MIN);
-NCT_VRM_ATTR(in22_max, NCT_VRM_GT_VOUT, NCT_VRM_MAX);
-NCT_VRM_ATTR(in23_input, NCT_VRM_GT_VIN, NCT_VRM_INPUT);
-NCT_VRM_ATTR(in23_label, NCT_VRM_GT_VIN, NCT_VRM_LABEL);
-NCT_VRM_ATTR(in23_min, NCT_VRM_GT_VIN, NCT_VRM_MIN);
-NCT_VRM_ATTR(in23_max, NCT_VRM_GT_VIN, NCT_VRM_MAX);
-NCT_VRM_ATTR(curr2_input, NCT_VRM_GT_IOUT, NCT_VRM_INPUT);
-NCT_VRM_ATTR(curr2_label, NCT_VRM_GT_IOUT, NCT_VRM_LABEL);
-NCT_VRM_ATTR(curr2_min, NCT_VRM_GT_IOUT, NCT_VRM_MIN);
-NCT_VRM_ATTR(curr2_max, NCT_VRM_GT_IOUT, NCT_VRM_MAX);
-NCT_VRM_ATTR(curr4_input, NCT_VRM_GT_IIN, NCT_VRM_INPUT);
-NCT_VRM_ATTR(curr4_label, NCT_VRM_GT_IIN, NCT_VRM_LABEL);
-NCT_VRM_ATTR(curr4_min, NCT_VRM_GT_IIN, NCT_VRM_MIN);
-NCT_VRM_ATTR(curr4_max, NCT_VRM_GT_IIN, NCT_VRM_MAX);
-NCT_VRM_ATTR(power2_input, NCT_VRM_GT_POUT, NCT_VRM_INPUT);
-NCT_VRM_ATTR(power2_label, NCT_VRM_GT_POUT, NCT_VRM_LABEL);
-NCT_VRM_ATTR(power2_input_lowest, NCT_VRM_GT_POUT, NCT_VRM_MIN);
-NCT_VRM_ATTR(power2_input_highest, NCT_VRM_GT_POUT, NCT_VRM_MAX);
-NCT_VRM_ATTR(power4_input, NCT_VRM_GT_PIN, NCT_VRM_INPUT);
-NCT_VRM_ATTR(power4_label, NCT_VRM_GT_PIN, NCT_VRM_LABEL);
-NCT_VRM_ATTR(power4_input_lowest, NCT_VRM_GT_PIN, NCT_VRM_MIN);
-NCT_VRM_ATTR(power4_input_highest, NCT_VRM_GT_PIN, NCT_VRM_MAX);
-NCT_VRM_ATTR(temp21_input, NCT_VRM_GT_TEMP, NCT_VRM_INPUT);
-NCT_VRM_ATTR(temp21_label, NCT_VRM_GT_TEMP, NCT_VRM_LABEL);
-NCT_VRM_ATTR(temp21_min, NCT_VRM_GT_TEMP, NCT_VRM_MIN);
-NCT_VRM_ATTR(temp21_max, NCT_VRM_GT_TEMP, NCT_VRM_MAX);
+NCT_VRM_CHAN(temp22, nct_vrm_ctrl_show, NCT_VRM_CTRL_NR, min, max);
 
 static struct nct6687_data* nct6687_update_device(struct device* dev);
 
@@ -1232,10 +1262,8 @@ static ssize_t nct_vrm_mos_show(struct device* dev, struct device_attribute* att
     return sysfs_emit(buf, "%ld\n", val);
 }
 
-static SENSOR_DEVICE_ATTR_2(temp3_min, 0444, nct_vrm_mos_show, NULL,
-    NCT_VRM_MOS_NR, NCT_VRM_MIN);
-static SENSOR_DEVICE_ATTR_2(temp3_max, 0444, nct_vrm_mos_show, NULL,
-    NCT_VRM_MOS_NR, NCT_VRM_MAX);
+NCT_VRM_ATTR(temp3_min, nct_vrm_mos_show, NCT_VRM_MOS_NR, NCT_VRM_MIN);
+NCT_VRM_ATTR(temp3_max, nct_vrm_mos_show, NCT_VRM_MOS_NR, NCT_VRM_MAX);
 
 static umode_t nct6687_vrm_attr_is_visible(struct kobject* kobj,
     struct attribute* attr, int idx)
@@ -1255,76 +1283,31 @@ static umode_t nct6687_vrm_attr_is_visible(struct kobject* kobj,
 }
 
 static struct attribute* nct6687_vrm_attrs[] = {
-    &sensor_dev_attr_vrm_cpu.dev_attr.attr,
-    &sensor_dev_attr_vrm_cpu_full.dev_attr.attr,
-    &sensor_dev_attr_vrm_sample_age.dev_attr.attr,
-    &sensor_dev_attr_vrm_sample_age_at_read.dev_attr.attr,
-    &sensor_dev_attr_vrm_prefetch_state.dev_attr.attr,
-    &sensor_dev_attr_vrm_busy_ns.dev_attr.attr,
-    &sensor_dev_attr_in20_input.dev_attr.attr,
-    &sensor_dev_attr_in20_label.dev_attr.attr,
-    &sensor_dev_attr_in20_min.dev_attr.attr,
-    &sensor_dev_attr_in20_max.dev_attr.attr,
-    &sensor_dev_attr_in21_input.dev_attr.attr,
-    &sensor_dev_attr_in21_label.dev_attr.attr,
-    &sensor_dev_attr_in21_min.dev_attr.attr,
-    &sensor_dev_attr_in21_max.dev_attr.attr,
-    &sensor_dev_attr_curr1_input.dev_attr.attr,
-    &sensor_dev_attr_curr1_label.dev_attr.attr,
-    &sensor_dev_attr_curr1_min.dev_attr.attr,
-    &sensor_dev_attr_curr1_max.dev_attr.attr,
-    &sensor_dev_attr_curr3_input.dev_attr.attr,
-    &sensor_dev_attr_curr3_label.dev_attr.attr,
-    &sensor_dev_attr_curr3_min.dev_attr.attr,
-    &sensor_dev_attr_curr3_max.dev_attr.attr,
-    &sensor_dev_attr_power1_input.dev_attr.attr,
-    &sensor_dev_attr_power1_label.dev_attr.attr,
-    &sensor_dev_attr_power1_input_lowest.dev_attr.attr,
-    &sensor_dev_attr_power1_input_highest.dev_attr.attr,
-    &sensor_dev_attr_power3_input.dev_attr.attr,
-    &sensor_dev_attr_power3_label.dev_attr.attr,
-    &sensor_dev_attr_power3_input_lowest.dev_attr.attr,
-    &sensor_dev_attr_power3_input_highest.dev_attr.attr,
-    &sensor_dev_attr_pwm9.dev_attr.attr,
-    &sensor_dev_attr_pwm9_label.dev_attr.attr,
-    &sensor_dev_attr_temp20_input.dev_attr.attr,
-    &sensor_dev_attr_temp20_label.dev_attr.attr,
-    &sensor_dev_attr_temp20_min.dev_attr.attr,
-    &sensor_dev_attr_temp20_max.dev_attr.attr,
-    &sensor_dev_attr_temp22_input.dev_attr.attr,
-    &sensor_dev_attr_temp22_label.dev_attr.attr,
-    &sensor_dev_attr_temp22_min.dev_attr.attr,
-    &sensor_dev_attr_temp22_max.dev_attr.attr,
-    &sensor_dev_attr_temp3_min.dev_attr.attr,
-    &sensor_dev_attr_temp3_max.dev_attr.attr,
-    &sensor_dev_attr_in22_input.dev_attr.attr,
-    &sensor_dev_attr_in22_label.dev_attr.attr,
-    &sensor_dev_attr_in22_min.dev_attr.attr,
-    &sensor_dev_attr_in22_max.dev_attr.attr,
-    &sensor_dev_attr_in23_input.dev_attr.attr,
-    &sensor_dev_attr_in23_label.dev_attr.attr,
-    &sensor_dev_attr_in23_min.dev_attr.attr,
-    &sensor_dev_attr_in23_max.dev_attr.attr,
-    &sensor_dev_attr_curr2_input.dev_attr.attr,
-    &sensor_dev_attr_curr2_label.dev_attr.attr,
-    &sensor_dev_attr_curr2_min.dev_attr.attr,
-    &sensor_dev_attr_curr2_max.dev_attr.attr,
-    &sensor_dev_attr_curr4_input.dev_attr.attr,
-    &sensor_dev_attr_curr4_label.dev_attr.attr,
-    &sensor_dev_attr_curr4_min.dev_attr.attr,
-    &sensor_dev_attr_curr4_max.dev_attr.attr,
-    &sensor_dev_attr_power2_input.dev_attr.attr,
-    &sensor_dev_attr_power2_label.dev_attr.attr,
-    &sensor_dev_attr_power2_input_lowest.dev_attr.attr,
-    &sensor_dev_attr_power2_input_highest.dev_attr.attr,
-    &sensor_dev_attr_power4_input.dev_attr.attr,
-    &sensor_dev_attr_power4_label.dev_attr.attr,
-    &sensor_dev_attr_power4_input_lowest.dev_attr.attr,
-    &sensor_dev_attr_power4_input_highest.dev_attr.attr,
-    &sensor_dev_attr_temp21_input.dev_attr.attr,
-    &sensor_dev_attr_temp21_label.dev_attr.attr,
-    &sensor_dev_attr_temp21_min.dev_attr.attr,
-    &sensor_dev_attr_temp21_max.dev_attr.attr,
+    NCT_VRM_PTR(vrm_cpu),
+    NCT_VRM_PTR(vrm_cpu_full),
+    NCT_VRM_PTR(vrm_sample_age),
+    NCT_VRM_PTR(vrm_sample_age_at_read),
+    NCT_VRM_PTR(vrm_prefetch_state),
+    NCT_VRM_PTR(vrm_busy_ns),
+    NCT_VRM_CHAN_PTRS(in20, min, max),
+    NCT_VRM_CHAN_PTRS(in21, min, max),
+    NCT_VRM_CHAN_PTRS(curr1, min, max),
+    NCT_VRM_CHAN_PTRS(curr3, min, max),
+    NCT_VRM_CHAN_PTRS(power1, input_lowest, input_highest),
+    NCT_VRM_CHAN_PTRS(power3, input_lowest, input_highest),
+    NCT_VRM_PTR(pwm9),
+    NCT_VRM_PTR(pwm9_label),
+    NCT_VRM_CHAN_PTRS(temp20, min, max),
+    NCT_VRM_CHAN_PTRS(temp22, min, max),
+    NCT_VRM_PTR(temp3_min),
+    NCT_VRM_PTR(temp3_max),
+    NCT_VRM_CHAN_PTRS(in22, min, max),
+    NCT_VRM_CHAN_PTRS(in23, min, max),
+    NCT_VRM_CHAN_PTRS(curr2, min, max),
+    NCT_VRM_CHAN_PTRS(curr4, min, max),
+    NCT_VRM_CHAN_PTRS(power2, input_lowest, input_highest),
+    NCT_VRM_CHAN_PTRS(power4, input_lowest, input_highest),
+    NCT_VRM_CHAN_PTRS(temp21, min, max),
     NULL,
 };
 
@@ -1378,20 +1361,16 @@ static ssize_t nct_ec08_show(struct device* dev, struct device_attribute* attr, 
     return sysfs_emit(buf, "%ld\n", val);
 }
 
-static SENSOR_DEVICE_ATTR_2(in24_input, 0444, nct_ec08_show, NULL,
-    NCT_EC08_CPU_SA, NCT_VRM_INPUT);
-static SENSOR_DEVICE_ATTR_2(in24_label, 0444, nct_ec08_show, NULL,
-    NCT_EC08_CPU_SA, NCT_VRM_LABEL);
-static SENSOR_DEVICE_ATTR_2(flow1_input, 0444, nct_ec08_show, NULL,
-    NCT_EC08_WATER_FLOW, NCT_VRM_INPUT);
-static SENSOR_DEVICE_ATTR_2(flow1_label, 0444, nct_ec08_show, NULL,
-    NCT_EC08_WATER_FLOW, NCT_VRM_LABEL);
+NCT_VRM_ATTR(in24_input, nct_ec08_show, NCT_EC08_CPU_SA, NCT_VRM_INPUT);
+NCT_VRM_ATTR(in24_label, nct_ec08_show, NCT_EC08_CPU_SA, NCT_VRM_LABEL);
+NCT_VRM_ATTR(flow1_input, nct_ec08_show, NCT_EC08_WATER_FLOW, NCT_VRM_INPUT);
+NCT_VRM_ATTR(flow1_label, nct_ec08_show, NCT_EC08_WATER_FLOW, NCT_VRM_LABEL);
 
 static struct attribute* nct6687_ec08_attrs[] = {
-    &sensor_dev_attr_in24_input.dev_attr.attr,
-    &sensor_dev_attr_in24_label.dev_attr.attr,
-    &sensor_dev_attr_flow1_input.dev_attr.attr,
-    &sensor_dev_attr_flow1_label.dev_attr.attr,
+    NCT_VRM_PTR(in24_input),
+    NCT_VRM_PTR(in24_label),
+    NCT_VRM_PTR(flow1_input),
+    NCT_VRM_PTR(flow1_label),
     NULL,
 };
 
@@ -1407,8 +1386,10 @@ static umode_t nct6687_ec08_attr_is_visible(struct kobject* kobj,
     if (!data || !data->ec08_enabled)
         return 0;
     /* Hide Water Flow when probe saw raw13 == 0x1FFF (0xFF/0xF8..0xFF, unattached). */
-    if (sattr->nr == NCT_EC08_WATER_FLOW && !data->ec08_flow_valid)
+    if (sattr->nr == NCT_EC08_WATER_FLOW && !data->ec08_flow_valid) {
+        data->ec08_flow_hidden = true;
         return 0;
+    }
     return 0444;
 }
 

@@ -28,25 +28,6 @@ def _modes(raw: list) -> list[int | None]:
     return [None if m is None else _int(m) for m in raw]
 
 
-@pytest.fixture(scope="session")
-def c_mailbox_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    out = tmp_path_factory.mktemp("vrm_sample") / "vrm_mailbox"
-    src = Path(__file__).with_name("vrm_mailbox.c")
-    subprocess.check_call(
-        [
-            "cc",
-            "-Wall",
-            "-Werror",
-            "-Wno-unused-function",
-            "-DNCT_VRM_MAILBOX_HOST",
-            "-o",
-            str(out),
-            str(src),
-        ]
-    )
-    return out
-
-
 def _c_args(sc: dict) -> list[str]:
     args = ["--cache-page", str(sc["cache"]["page"])]
     for p, m in enumerate(_modes(sc["cache"]["vout_mode"])):

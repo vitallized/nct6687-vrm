@@ -1,8 +1,7 @@
 /* eSIO mailbox: idle window, proto/START/status/payload. Then the PAGE
  * sample, the PMBus sequence built on those mailbox ops.
  *
- * Kernel C and the userspace reader (nct6687_vrm.py) keep the same named
- * ops. Host compile: tests/vrm_mailbox.c with -DNCT_VRM_MAILBOX_HOST
+ * Shared with the /dev/port helper (nct6687_vrm_port.c). Host compile: tests/vrm_mailbox.c with -DNCT_VRM_MAILBOX_HOST
  * (fake inb/outb/delay inside that TU — no linux headers, no /dev/port).
  * PAGE sample traffic must match tests/golden_vrm_sample.json.
  *
@@ -61,14 +60,27 @@ typedef uint64_t u64;
  *     the EN write and 20 us gap before it. EN is already set: the mux cycle
  *     writes 0x60=EN before the body and prep_clear writes EN back. HWiNFO
  *     8.55 starts every transaction on this EC with that one write.
- * A failed sample, or a VOUT word of 0, turns them all off until reload.
+ *   NO_STATUS (2026-12-24 trial): after a transaction whose status was 0,
+ *     prep_clear does not write 0xFF over the two status bytes either: they
+ *     are write-to-clear, and already 0.
+ *   OPEN_POLL (2026-12-24 trial): START leaves the window open on 0x60, so a
+ *     check is one access, not four. An open register can be read again without
+ *     selecting it (tested that day), but whether 0x60 then shows the live START
+ *     bit has to be seen: see nct_vrm_check_start.
+ *   WARM (2026-12-24 trial): the status and the CLEAR pulse are skipped on a
+ *     session's first word as well when the last session ended clean.
+ * A failed sample, or a CPU VOUT word of 0, turns them all off until reload.
  */
 #define NCT_VRM_FAST_KEEP_CTRL 0x02
 #define NCT_VRM_FAST_KEEP_SETUP 0x04
 #define NCT_VRM_FAST_NO_CLEAR 0x08
 #define NCT_VRM_FAST_ONE_START 0x10
+#define NCT_VRM_FAST_NO_STATUS 0x20
+#define NCT_VRM_FAST_OPEN_POLL 0x40
+#define NCT_VRM_FAST_WARM 0x80
 #define NCT_VRM_FAST_SHORTCUTS (NCT_VRM_FAST_KEEP_CTRL | NCT_VRM_FAST_KEEP_SETUP | \
-	NCT_VRM_FAST_NO_CLEAR | NCT_VRM_FAST_ONE_START)
+	NCT_VRM_FAST_NO_CLEAR | NCT_VRM_FAST_ONE_START | NCT_VRM_FAST_NO_STATUS | \
+		NCT_VRM_FAST_OPEN_POLL | NCT_VRM_FAST_WARM)
 
 /* Window state, one writer (the caller holds EC_io_lock). */
 static struct {
@@ -89,6 +101,14 @@ static struct {
 	u8 addr;
 	/* The last transaction finished with status 0. */
 	bool clean;
+	/* So did the last one of the session before (WARM). */
+	bool warm;
+	/* OPEN_POLL: the window is open on 0x60, and what the proof has seen. */
+	bool open;
+	bool open_dead;
+	u8 open_busy;
+	u8 open_done;
+	u8 open_late;
 	/* Shortcuts failed once: off until the module reloads. */
 	bool shortcuts_dead;
 	/* Last transaction armed and how it ended, for the failure log:
@@ -101,6 +121,9 @@ static struct {
 	bool sts_read;
 	u8 last_sts;
 } nct_vrm_win;
+
+/* OPEN_POLL gave a wrong answer and is off until reload. Kernel logs it. */
+static void nct_vrm_warn_open_poll(u8 quick, u8 real);
 
 static inline bool nct_vrm_short(unsigned bit)
 {
@@ -235,7 +258,10 @@ static inline void nct_vrm_win_session(bool on, unsigned fast)
 	nct_vrm_win.idle_known = false;
 	nct_vrm_win.ctrl_known = false;
 	nct_vrm_win.setup_known = 0;
-	nct_vrm_win.clean = false;
+	if (!on)
+		nct_vrm_win.warm = nct_vrm_win.clean;
+	nct_vrm_win.clean = on && nct_vrm_win.warm && (fast & NCT_VRM_FAST_WARM);
+	nct_vrm_win.open = false;
 	if (on) {
 		nct_vrm_win.last_proto = 0;
 		nct_vrm_win.last_cmd = 0;
@@ -261,7 +287,8 @@ static void nct_vrm_win_close(struct nct6687_data* data)
 	nct_vrm_win.idle_known = true;
 }
 
-static int nct_vrm_esio_write(struct nct6687_data* data, u8 index, u8 value)
+/* leave_open: the caller reads this register again, then closes. */
+static int nct_vrm_esio_write_win(struct nct6687_data* data, u8 index, u8 value, bool leave_open)
 {
 	int rc = 0;
 
@@ -271,7 +298,11 @@ static int nct_vrm_esio_write(struct nct6687_data* data, u8 index, u8 value)
 	else {
 		nct_vrm_outb(data->addr + EC_SPACE_INDEX_REGISTER_OFFSET, index);
 		nct_vrm_outb(data->addr + EC_SPACE_DATA_REGISTER_OFFSET, value);
-		nct_vrm_win_close(data);
+		nct_vrm_win.open = leave_open;
+		if (leave_open)
+			nct_vrm_win.idle_known = false;
+		else
+			nct_vrm_win_close(data);
 		if (index == 0x60) {
 			nct_vrm_win.ctrl = value & ~NCT_VRM_SMB_START;
 			nct_vrm_win.ctrl_known = true;
@@ -283,6 +314,11 @@ static int nct_vrm_esio_write(struct nct6687_data* data, u8 index, u8 value)
 	}
 	nct_vrm_busy_leave();
 	return rc;
+}
+
+static int nct_vrm_esio_write(struct nct6687_data* data, u8 index, u8 value)
+{
+	return nct_vrm_esio_write_win(data, index, value, false);
 }
 
 /* proto (0x63) or address (0x65): skipped under KEEP_SETUP when unchanged. */
@@ -327,9 +363,9 @@ static int nct_vrm_prep_clear(struct nct6687_data* data)
 	u8 ctrl;
 	int rc;
 
-	if ((rc = nct_vrm_esio_write(data, 0x03, 0xff)))
-		return rc;
-	if ((rc = nct_vrm_esio_write(data, 0x04, 0xff)))
+	if (!(nct_vrm_short(NCT_VRM_FAST_NO_STATUS) && nct_vrm_win.clean) &&
+		((rc = nct_vrm_esio_write(data, 0x03, 0xff)) ||
+		(rc = nct_vrm_esio_write(data, 0x04, 0xff))))
 		return rc;
 	if (nct_vrm_short(NCT_VRM_FAST_NO_CLEAR) && nct_vrm_win.clean)
 		return 0;
@@ -362,8 +398,19 @@ static int nct_vrm_prep_clear(struct nct6687_data* data)
 #define NCT_VRM_START_BYTE_FIRST_US 2000
 #define NCT_VRM_START_GUARD_US 1000
 #define NCT_VRM_START_MIN_SAMPLE_US 2000
-#define NCT_VRM_START_MAX_FIRST_US 8000
-#define NCT_VRM_START_TRIM_US 100
+/* Above the slowest word seen (13 ms). It was 8 ms, and on 2026-12-24, with words
+ * at 7-10 ms, the learned sleep sat on that limit and half the words needed a
+ * second check.
+ */
+#define NCT_VRM_START_MAX_FIRST_US 14000
+/* Aim just past the end of a word: a first check that came too early moves the
+ * next one BUMP later, one in time moves it TRIM earlier, so about one word in
+ * BUMP / TRIM needs a second check (32 us and a wakeup). Do not aim for fewer:
+ * words have a long tail. Of 155 on 2026-12-24, 81% were done in 8 ms, 90% in 9,
+ * 97% in 11. With TRIM 20 the wait settled at 13 ms, which saved 3% of the CPU
+ * and made a sample 35 ms longer.
+ */
+#define NCT_VRM_START_TRIM_US 50
 #define NCT_VRM_START_BUMP_US 400
 #define NCT_VRM_START_BUDGET_US 100000
 #define NCT_VRM_POLL_MIN_US 800
@@ -386,9 +433,8 @@ static unsigned nct_vrm_start_first_next(unsigned cur_us, unsigned tries,
 			next -= NCT_VRM_START_TRIM_US;
 		else
 			next = NCT_VRM_START_GUARD_US;
-	} else if (tries >= 2 && elapsed_us >= NCT_VRM_START_MIN_SAMPLE_US) {
-		unsigned cap = elapsed_us > NCT_VRM_START_GUARD_US ?
-			elapsed_us - NCT_VRM_START_GUARD_US : NCT_VRM_START_GUARD_US;
+	} else if (elapsed_us >= NCT_VRM_START_MIN_SAMPLE_US) {
+		unsigned cap = elapsed_us;
 
 		if (cap > NCT_VRM_START_MAX_FIRST_US)
 			cap = NCT_VRM_START_MAX_FIRST_US;
@@ -415,6 +461,65 @@ static u64 nct_vrm_wait_now_ns(void)
  */
 #define NCT_VRM_ARM_UDELAY 20
 
+/* Is START still set? With OPEN_POLL the window is open on 0x60 and one read of
+ * the data port answers. That is believed only once it is proven here: until
+ * it has agreed with a normal read on PROOF_BUSY running and PROOF_DONE finished
+ * words, each answer is checked. "Done" while the word still runs would hand out
+ * an old word, so that ends it at once; "busy" for a finished word only costs
+ * time, but MAX_LATE of those mean it does not follow the bit. MAX_BUSY without
+ * the proof means words do not finish while the window is open. Afterwards
+ * anything but EN alone (0x80) for "done" is still checked.
+ */
+#define NCT_VRM_OPEN_PROOF_BUSY 8
+#define NCT_VRM_OPEN_PROOF_DONE 32
+#define NCT_VRM_OPEN_MAX_LATE 3
+#define NCT_VRM_OPEN_MAX_BUSY 100
+
+static int nct_vrm_check_start(struct nct6687_data* data, u8* ctrl)
+{
+	bool proven = nct_vrm_win.open_busy >= NCT_VRM_OPEN_PROOF_BUSY &&
+		nct_vrm_win.open_done >= NCT_VRM_OPEN_PROOF_DONE;
+	bool busy;
+	u8 quick;
+	int rc;
+
+	if (!nct_vrm_win.open)
+		return nct_vrm_esio_read(data, 4, 0x60, ctrl);
+	nct_vrm_busy_enter();
+	quick = nct_vrm_inb(data->addr + EC_SPACE_DATA_REGISTER_OFFSET);
+	busy = quick & NCT_VRM_SMB_START;
+	if (busy && proven) {
+		*ctrl = quick;
+		nct_vrm_busy_leave();
+		return 0;
+	}
+	nct_vrm_win_close(data);
+	nct_vrm_win.open = false;
+	if (proven && quick == NCT_VRM_SMB_EN) {
+		*ctrl = quick;
+		nct_vrm_busy_leave();
+		return 0;
+	}
+	rc = nct_vrm_esio_read(data, 4, 0x60, ctrl);
+	if (!rc && !proven) {
+		bool really = *ctrl & NCT_VRM_SMB_START;
+
+		if (busy && really)
+			nct_vrm_win.open_busy++;
+		else if (busy)
+			nct_vrm_win.open_late++;
+		else if (!really && nct_vrm_win.open_done < NCT_VRM_OPEN_PROOF_DONE)
+			nct_vrm_win.open_done++;
+		if ((!busy && really) || nct_vrm_win.open_late >= NCT_VRM_OPEN_MAX_LATE ||
+			nct_vrm_win.open_busy >= NCT_VRM_OPEN_MAX_BUSY) {
+			nct_vrm_win.open_dead = true;
+			nct_vrm_warn_open_poll(quick, *ctrl);
+		}
+	}
+	nct_vrm_busy_leave();
+	return rc;
+}
+
 static int nct_vrm_wait_start_clear(struct nct6687_data* data)
 {
 	bool is_word = nct_vrm_win.last_proto == NCT_VRM_PROTO_RW;
@@ -433,7 +538,7 @@ static int nct_vrm_wait_start_clear(struct nct6687_data* data)
 	t0 = nct_vrm_wait_now_ns();
 	nct_vrm_usleep_range(initial - 200, initial);
 	for (i = 0; i < NCT_VRM_START_TRIES; i++) {
-		if (nct_vrm_esio_read(data, 4, 0x60, &ctrl))
+		if (nct_vrm_check_start(data, &ctrl))
 			return -EIO;
 		now = nct_vrm_wait_now_ns();
 		elapsed_us = (t0 && now > t0) ? (unsigned)((now - t0) / 1000ULL) : 0;
@@ -444,8 +549,12 @@ static int nct_vrm_wait_start_clear(struct nct6687_data* data)
 			return 0;
 		}
 		if (elapsed_us >= NCT_VRM_START_BUDGET_US)
-			return -ETIMEDOUT;
+			break;
 		nct_vrm_usleep_range(NCT_VRM_POLL_MIN_US, NCT_VRM_POLL_MAX_US);
+	}
+	if (nct_vrm_win.open) {
+		nct_vrm_win_close(data);
+		nct_vrm_win.open = false;
 	}
 	return -ETIMEDOUT;
 }
@@ -488,7 +597,8 @@ static int nct_vrm_arm_start(struct nct6687_data* data, u8 proto, u8 addr, u8 cm
 			nct_vrm_udelay(NCT_VRM_ARM_UDELAY);
 	}
 	if (!rc)
-		rc = nct_vrm_esio_write(data, 0x60, NCT_VRM_SMB_EN | NCT_VRM_SMB_START);
+		rc = nct_vrm_esio_write_win(data, 0x60, NCT_VRM_SMB_EN | NCT_VRM_SMB_START,
+			nct_vrm_short(NCT_VRM_FAST_OPEN_POLL) && !nct_vrm_win.open_dead);
 	nct_vrm_busy_leave();
 	return rc ? -EIO : 0;
 }
@@ -559,13 +669,14 @@ static int nct_vrm_read_word(struct nct6687_data* data, u8 addr, u8 cmd, u16* ou
 
 static void nct_vrm_invalidate_smbus(struct nct6687_data* data)
 {
+	nct_vrm_win.warm = nct_vrm_win.clean = false;
 	data->vrm_smbus_page = -1;
 	data->vrm_vout_mode_valid[0] = false;
 	data->vrm_vout_mode_valid[1] = false;
 }
 
 /*
- * Production PAGE sample — source of truth for userspace _sample_page:
+ * PAGE sample, for the kernel and nct6687_vrm_port.c:
  *   PAGE write+readback (cache miss), VOUT_MODE 0x20 (cached),
  *   then VOUT 0x8B, IOUT 0x8C, POUT 0x96, PIN 0x97, IIN 0x89, VIN 0x88, TEMP 0x8D.
  *   Order is VOUT, IOUT, POUT, PIN, IIN, VIN, TEMP. TEMP2 (0x8E, controller die) is one
@@ -576,12 +687,13 @@ static void nct_vrm_invalidate_smbus(struct nct6687_data* data)
  * enum nct_vrm_metric and is only written on success. raw may be NULL; when
  * set, it receives those same words.
  */
-/* With shortcuts on, a VOUT word of 0 means they broke the read (a running
- * rail is never 0 V): fail the sample so the session turns them off.
+/* With shortcuts on, a CPU VOUT word of 0 means they broke the read (this code
+ * runs on that rail): fail the sample so the session turns them off. PAGE 1 is
+ * not evidence: an idle iGPU rail really is at 0 V.
  */
-static bool nct_vrm_short_suspect(u16 vout)
+static bool nct_vrm_short_suspect(u8 page, u16 vout)
 {
-	return vout == 0 && nct_vrm_short(NCT_VRM_FAST_SHORTCUTS);
+	return page == 0 && vout == 0 && nct_vrm_short(NCT_VRM_FAST_SHORTCUTS);
 }
 
 static int nct_vrm_sample_page_words(struct nct6687_data* data, u8 addr, u8 page,
@@ -631,7 +743,7 @@ static int nct_vrm_sample_page_words(struct nct6687_data* data, u8 addr, u8 page
 
 	if (lite) {
 		if (nct_vrm_read_word(data, addr, 0x8b, &vout) || nct_vrm_read_word(data, addr, 0x8c, &iout)
-			|| nct_vrm_read_word(data, addr, 0x96, &pout) || nct_vrm_short_suspect(vout)) {
+			|| nct_vrm_read_word(data, addr, 0x96, &pout) || nct_vrm_short_suspect(page, vout)) {
 			nct_vrm_invalidate_smbus(data);
 			return -EIO;
 		}
@@ -656,7 +768,7 @@ static int nct_vrm_sample_page_words(struct nct6687_data* data, u8 addr, u8 page
 	if (nct_vrm_read_word(data, addr, 0x8b, &vout) || nct_vrm_read_word(data, addr, 0x8c, &iout)
 		|| nct_vrm_read_word(data, addr, 0x96, &pout) || nct_vrm_read_word(data, addr, 0x97, &pin)
 		|| nct_vrm_read_word(data, addr, 0x89, &iin) || nct_vrm_read_word(data, addr, 0x88, &vin)
-		|| nct_vrm_read_word(data, addr, 0x8d, &temp) || nct_vrm_short_suspect(vout)) {
+		|| nct_vrm_read_word(data, addr, 0x8d, &temp) || nct_vrm_short_suspect(page, vout)) {
 		nct_vrm_invalidate_smbus(data);
 		return -EIO;
 	}

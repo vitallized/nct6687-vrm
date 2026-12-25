@@ -1,12 +1,8 @@
 """Host-compiled VRM demand session: due, backoff, and mux restore.
 
-Live box (2026-09-20): after 1.2 s with no vrm_cpu reads, first cat returned
-in 0.11 ms (stale cache). Immediate second read took 48.7 ms (PAGE sample).
-A fan-triggered update_vrm had last_updated inside 1 s; first demand used
-gap>=HZ → interval=HZ and skipped. Floor is 20 ms.
-
 The session is the test surface. io=1 means a PAGE attempt touched the eSIO
-window. A skip leaves the window alone.
+window. A skip leaves the window alone. When a session is started at all is
+tests/test_vrm_driver.py.
 """
 
 from __future__ import annotations
@@ -15,33 +11,11 @@ import errno
 import subprocess
 from pathlib import Path
 
-import pytest
-
 # Independent jiffy literals: HZ=1000 so 1 jiffy = 1 ms.
 HZ = 1000
 FLOOR = 20
-IDLE_GAP = 1200  # 1.2 s since last vrm_cpu
 FAN_CACHE_AGE = 100  # recent background PAGE, older than floor, younger than 1 s
 ADDR = "0xc0"
-
-
-@pytest.fixture(scope="session")
-def c_mailbox_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    out = tmp_path_factory.mktemp("vrm_demand") / "vrm_mailbox"
-    src = Path(__file__).with_name("vrm_mailbox.c")
-    subprocess.check_call(
-        [
-            "cc",
-            "-Wall",
-            "-Werror",
-            "-Wno-unused-function",
-            "-DNCT_VRM_MAILBOX_HOST",
-            "-o",
-            str(out),
-            str(src),
-        ]
-    )
-    return out
 
 
 def _demand(
@@ -49,11 +23,9 @@ def _demand(
     *,
     now: int,
     demanded: bool = False,
-    last_read: int = 0,
     last_updated: int = 0,
     fails: int = 0,
     cpu_valid: bool = False,
-    read_gap: int = 0,
     extra: tuple[str, ...] = (),
 ) -> dict[str, int]:
     cmd = [
@@ -65,14 +37,10 @@ def _demand(
         str(HZ),
         "--floor",
         str(FLOOR),
-        "--last-read",
-        str(last_read),
         "--last-updated",
         str(last_updated),
         "--fails",
         str(fails),
-        "--read-gap",
-        str(read_gap),
     ]
     if demanded:
         cmd.append("--demand")
@@ -87,49 +55,14 @@ def _demand(
     return got
 
 
-def test_vrm_sysfs_read_returns_the_cached_sample() -> None:
-    text = (Path(__file__).resolve().parents[1] / "dkms" / "nct6687_vrm.inc.c").read_text()
-    enter = text.split("static void nct_vrm_session_enter", 1)[1].split("\nstatic ", 1)[0]
-    show = text.split("static ssize_t nct_vrm_show", 1)[1].split("\nstatic ", 1)[0]
-    cpu = text.split("static ssize_t vrm_cpu_show", 1)[1].split("\nstatic ", 1)[0]
-    sample = text.split("static void nct_vrm_sample_mos", 1)[1].split("\nstatic ", 1)[0]
-    assert "nct_vrm_session_enter" not in show
-    assert "nct_vrm_session_enter" not in cpu
-    assert "nct_vrm_snap_read" in show
-    assert "nct_vrm_snap_read" in cpu
-    # vrm_cpu shows VOUT IOUT POUT only, so it may get a lite sample; every
-    # other VRM read asks for a full one.
-    assert "nct_vrm_kick(data, true, true)" in show
-    assert "nct_vrm_kick(data, true, false)" in cpu
-    assert "cancel_delayed_work_sync" in text
-    assert "nct_vrm_prefetch_note" in text
-    run = text.split("static void nct_vrm_run_sample", 1)[1].split("\nstatic void nct_vrm_now_work_fn", 1)[0]
-    assert "if (prefetch)" in run
-    assert "vrm_demand" in run
-    assert "vrm_sample_age" in text
-    for name in ("vrm_sample_age_show", "vrm_sample_age_at_read_show", "vrm_prefetch_state_show", "vrm_busy_ns_show"):
-        body = text.split(f"static ssize_t {name}", 1)[1].split("\nstatic ", 1)[0]
-        assert "nct_vrm_kick" not in body
-        assert "nct_vrm_prefetch_note(" not in body
-    assert "vrm_demand = true" in enter
-    assert "nct_vrm_session_lock" in enter
-    assert "nct_vrm_sample_mos" in enter
-    assert "want_demand" in enter
-    assert "time_after" in enter
-    assert "last_updated" in enter
-    assert "nct6687_read_pair" in sample
-    assert "nct_vrm_note_mos" in sample
-
-
-def test_first_demand_after_idle_samples_when_cache_older_than_20ms(
+def test_demand_samples_a_cache_older_than_20ms(
     c_mailbox_bin: Path,
 ) -> None:
-    # last_read is 1.2 s behind now. Fan cache is 100 ms old.
+    # Younger than the 1 Hz background rate, which must not hold a reader back.
     got = _demand(
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=10_000 - IDLE_GAP,
         last_updated=10_000 - FAN_CACHE_AGE,
         cpu_valid=True,
     )
@@ -146,7 +79,6 @@ def test_background_valid_skips_when_cache_younger_than_1s(c_mailbox_bin: Path) 
         c_mailbox_bin,
         now=10_000,
         demanded=False,
-        last_read=10_000 - 100,
         last_updated=10_000 - FAN_CACHE_AGE,
         cpu_valid=True,
     )
@@ -160,7 +92,6 @@ def test_background_valid_samples_after_1s(c_mailbox_bin: Path) -> None:
         c_mailbox_bin,
         now=10_000,
         demanded=False,
-        last_read=10_000 - HZ,
         last_updated=10_000 - (HZ + 1),
         cpu_valid=True,
     )
@@ -173,7 +104,6 @@ def test_invalid_demand_skips_inside_hz_over_4(c_mailbox_bin: Path) -> None:
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=10_000 - 50,
         last_updated=10_000 - 249,
         fails=1,
         cpu_valid=False,
@@ -187,7 +117,6 @@ def test_invalid_samples_after_hz_over_4(c_mailbox_bin: Path) -> None:
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=10_000 - 50,
         last_updated=10_000 - 251,
         fails=1,
     )
@@ -217,129 +146,22 @@ def test_invalid_after_many_fails_samples_after_8hz(c_mailbox_bin: Path) -> None
     assert got["io"] == 1
 
 
-def test_demand_samples_when_stamps_share_a_jiffy(c_mailbox_bin: Path) -> None:
-    # Production stamps last_updated and last_read from the same jiffy.
-    # A 50 ms poll must sample, not wait until the cache is 100 ms old.
-    got = _demand(
-        c_mailbox_bin,
-        now=10_050,
-        demanded=True,
-        last_read=10_000,
-        last_updated=10_000,
-        cpu_valid=True,
-    )
-    assert got["io"] == 1
-    assert got["read_gap"] == 50
-
-
-def test_demand_floor_samples_at_20ms(c_mailbox_bin: Path) -> None:
+def test_demand_samples_a_cache_of_20ms(c_mailbox_bin: Path) -> None:
     got = _demand(
         c_mailbox_bin,
         now=10_020,
         demanded=True,
-        last_read=10_000,
         last_updated=10_000,
         cpu_valid=True,
     )
     assert got["io"] == 1
-    assert got["read_gap"] == 20
 
 
-def test_demand_matches_50ms_poll_gap(c_mailbox_bin: Path) -> None:
+def test_demand_skips_a_cache_under_20ms(c_mailbox_bin: Path) -> None:
     got = _demand(
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=10_000 - 50,
-        last_updated=10_000 - 51,
-        cpu_valid=True,
-    )
-    assert got["io"] == 1
-    assert got["read_gap"] == 50
-
-
-def test_prefetch_floor_samples_when_the_gap_rule_skips(c_mailbox_bin: Path) -> None:
-    # Kick stamped last_read, then the PAGE sample finished 70 ms later.
-    # Prefetch starts 990 ms after that stamp. Cache age is 920. The gap
-    # rule wants 990 and skips. The prefetch floor still samples.
-    skipped = _demand(
-        c_mailbox_bin,
-        now=10_990,
-        demanded=True,
-        last_read=10_000,
-        last_updated=10_070,
-        cpu_valid=True,
-    )
-    assert skipped["io"] == 0
-    got = _demand(
-        c_mailbox_bin,
-        now=10_990,
-        demanded=True,
-        last_read=10_000,
-        last_updated=10_070,
-        cpu_valid=True,
-        extra=("--force-floor",),
-    )
-    assert got["io"] == 1
-
-
-def test_prefetch_floor_keeps_the_20ms_floor_and_fail_backoff(c_mailbox_bin: Path) -> None:
-    young = _demand(
-        c_mailbox_bin,
-        now=10_010,
-        demanded=True,
-        last_read=10_000,
-        last_updated=10_000,
-        cpu_valid=True,
-        extra=("--force-floor",),
-    )
-    assert young["io"] == 0
-    backed_off = _demand(
-        c_mailbox_bin,
-        now=10_000,
-        demanded=True,
-        last_updated=10_000 - 100,
-        fails=4,
-        extra=("--force-floor",),
-    )
-    assert backed_off["io"] == 0
-
-
-def test_demand_floor_blocks_sub_20ms(c_mailbox_bin: Path) -> None:
-    got = _demand(
-        c_mailbox_bin,
-        now=10_000,
-        demanded=True,
-        last_read=10_000 - 10,
-        last_updated=10_000 - 10,
-        cpu_valid=True,
-    )
-    assert got["io"] == 0
-    assert got["read_gap"] == 10
-
-
-def test_first_ever_demand_uses_floor_not_a_leftover_gap(c_mailbox_bin: Path) -> None:
-    # last_read==0 must not inherit a leftover 500 ms gap or a synthetic HZ.
-    got = _demand(
-        c_mailbox_bin,
-        now=10_000,
-        demanded=True,
-        last_read=0,
-        last_updated=10_000 - FAN_CACHE_AGE,
-        read_gap=500,
-        cpu_valid=True,
-    )
-    assert got["io"] == 1
-    assert got["read_gap"] == 0
-    assert got["fail"] == 0
-
-
-def test_first_ever_demand_still_respects_20ms_floor(c_mailbox_bin: Path) -> None:
-    got = _demand(
-        c_mailbox_bin,
-        now=10_000,
-        demanded=True,
-        last_read=0,
         last_updated=10_000 - 10,
         cpu_valid=True,
     )
@@ -351,7 +173,6 @@ def test_never_updated_cache_samples_on_demand(c_mailbox_bin: Path) -> None:
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=0,
         last_updated=0,
         cpu_valid=True,
     )
@@ -364,7 +185,6 @@ def test_controller_word_is_stored_as_millisi(c_mailbox_bin: Path) -> None:
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=0,
         last_updated=0,
         extra=("--word", "0x8e=0x0023"),
     )
@@ -378,7 +198,6 @@ def test_controller_read_failure_drops_the_sample(c_mailbox_bin: Path) -> None:
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=0,
         last_updated=0,
         extra=("--fail", "read_word:0x8e=1"),
     )
@@ -393,7 +212,6 @@ def test_page_failure_increments_fail_and_does_not_clear_it(c_mailbox_bin: Path)
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=0,
         last_updated=0,
         fails=2,
         extra=("--fail", "read_word:0x8d=1"),
@@ -488,7 +306,6 @@ def test_mux_restore_failure_drops_the_sample_and_backs_off(c_mailbox_bin: Path)
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=0,
         last_updated=0,
         fails=1,
         extra=("--byte", "0x20=0x40", "--word", "0x8b=1000", "--reject-mux-restore"),
@@ -506,7 +323,6 @@ def test_gt_failure_backs_off_without_dropping_the_cpu_rail(c_mailbox_bin: Path)
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=0,
         last_updated=0,
         extra=(
             "--gt",
@@ -514,8 +330,6 @@ def test_gt_failure_backs_off_without_dropping_the_cpu_rail(c_mailbox_bin: Path)
             "read_word:0x8d=2",
             "--then-now",
             "10200",
-            "--then-last-read",
-            "10100",
         ),
     )
     assert got["cpu_valid"] == 1
@@ -530,7 +344,6 @@ def test_gt_retries_after_its_backoff(c_mailbox_bin: Path) -> None:
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=0,
         last_updated=0,
         extra=(
             "--gt",
@@ -538,8 +351,6 @@ def test_gt_retries_after_its_backoff(c_mailbox_bin: Path) -> None:
             "read_word:0x8d=2",
             "--then-now",
             "10251",
-            "--then-last-read",
-            "10100",
             # A GT attribute read asks for a full sample (a lite one skips GT).
             "--then-full",
         ),
@@ -555,7 +366,6 @@ def test_good_sample_stores_vout_and_clears_fail(c_mailbox_bin: Path) -> None:
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=0,
         last_updated=0,
         fails=3,
         extra=("--byte", "0x20=0x40", "--word", "0x8b=1000"),
@@ -577,7 +387,6 @@ def _lite(c_mailbox_bin: Path, *extra: str, full_at: int = 9_500) -> dict[str, i
         c_mailbox_bin,
         now=10_000,
         demanded=True,
-        last_read=9_900,
         last_updated=9_900,
         cpu_valid=True,
         # PAGE and VOUT_MODE already cached, as after the first sample.
@@ -599,22 +408,12 @@ def test_full_reader_gets_every_word_and_the_controller(c_mailbox_bin: Path) -> 
     got = _lite(c_mailbox_bin, "--want-full")
     assert got["pm_ops"] == 8  # VOUT IOUT POUT PIN IIN VIN TEMP + controller 0x8E
     assert got["full_at"] == 10_000
-    assert got["want_full"] == 0
 
 
 def test_lite_turns_full_after_full_every(c_mailbox_bin: Path) -> None:
     got = _lite(c_mailbox_bin, full_at=10_000 - 2 * HZ)
     assert got["pm_ops"] == 8
     assert got["full_at"] == 10_000
-
-
-def test_lite_waits_while_a_full_reader_is_recent(c_mailbox_bin: Path) -> None:
-    # hwinfo or sensors read 3 s ago: every sample stays full, so POUT and PIN
-    # shown together come from one sample.
-    got = _lite(c_mailbox_bin, "--full-asked-at", str(10_000 - 3 * HZ))
-    assert got["pm_ops"] == 8
-    got = _lite(c_mailbox_bin, "--full-asked-at", str(10_000 - 5 * HZ))
-    assert got["pm_ops"] == 3
 
 
 def test_session_checks_idle_once_and_nopause_keeps_the_access_count(c_mailbox_bin: Path) -> None:
@@ -642,6 +441,15 @@ def test_each_shortcut_cuts_accesses_and_keeps_the_values(c_mailbox_bin: Path) -
         seen[bits] = got["ports"]
     # All three together: about a third fewer accesses than vrm_fast=1.
     assert seen[14] < base["ports"] * 0.72, (base["ports"], seen)
+
+
+def test_no_status_write_saves_two_writes_a_word_and_keeps_the_values(c_mailbox_bin: Path) -> None:
+    base = _full_fast(c_mailbox_bin, 31)
+    got = _full_fast(c_mailbox_bin, 63)
+    assert got["shortcuts_dead"] == 0
+    assert [got[f"rail{m}"] for m in range(7)] == [base[f"rail{m}"] for m in range(7)]
+    # Two writes of four accesses, on every word but the session's first.
+    assert got["ports"] == base["ports"] - 8 * (base["pm_ops"] - 1)
 
 
 def test_a_failed_sample_turns_the_shortcuts_off(c_mailbox_bin: Path) -> None:
@@ -738,14 +546,13 @@ def test_demand_sampled_result_distinguishes_skip_fail_lite_and_full(c_mailbox_b
         c_mailbox_bin,
         now=10_000,
         demanded=False,
-        last_read=10_000 - 100,
         last_updated=10_000 - FAN_CACHE_AGE,
         cpu_valid=True,
     )
     assert skipped["sampled"] == 0
 
 
-def test_start_first_sleep_trims_gently_and_climbs_back_up(c_mailbox_bin: Path) -> None:
+def test_start_first_sleep_settles_just_past_the_word(c_mailbox_bin: Path) -> None:
     def nxt(cur: int, tries: int, elapsed: int) -> int:
         out = subprocess.check_output(
             [str(c_mailbox_bin), "start_first_next", str(cur), str(tries), str(elapsed)],
@@ -753,30 +560,20 @@ def test_start_first_sleep_trims_gently_and_climbs_back_up(c_mailbox_bin: Path) 
         )
         return int(out.strip())
 
-    # First check already clear: gentle 100 us trim (not a 1000 us drop).
-    assert nxt(4000, 0, 4050) == 3900
-    # Cleared on 1st retry (sweet spot): unchanged.
-    assert nxt(4000, 1, 4900) == 4000
-    # Needed 3+ polls: climbs upward toward elapsed - 1000.
-    assert nxt(4000, 3, 7000) == 4400
-    assert nxt(5800, 2, 6900) == 5900
-    # Capped at 8000 us.
-    assert nxt(7900, 3, 12000) == 8000
-
-
-def test_kernel_inc_uses_sysfs_emit_suspend_and_sensor_gate() -> None:
-    text = (Path(__file__).resolve().parents[1] / "dkms" / "nct6687_vrm.inc.c").read_text()
-    assert "sprintf(" not in text
-    assert "spin_lock_irqsave(" not in text
-    assert "jiffies_to_msecs(jiffies)" not in text
-    eff_now = text.split("static unsigned long nct_vrm_eff_now_ms", 1)[1].split("\nstatic ", 1)[0]
-    assert "return nct_vrm_mono_ms();" in eff_now
-    assert "static void nct_vrm_suspend(" in text
-    assert "static void nct_vrm_resume(" in text
-    resume = text.split("static void nct_vrm_resume", 1)[1].split("\nstatic ", 1)[0]
-    assert "data->vrm_rail[0].valid = false;" in resume
-    assert "data->vrm_last_updated = 0;" in resume
-    assert "nct_vrm_invalidate_smbus(data);" in resume
-    sched = text.split("static void nct_vrm_schedule_sensors", 1)[1].split("\nstatic ", 1)[0]
-    assert "smp_load_acquire(&data->valid)" in sched
-    assert "time_after(jiffies" in sched
+    # In time: a little earlier next time.
+    assert nxt(4000, 0, 4050) == 3950
+    # Too early: later, but not past the moment the word was seen done.
+    assert nxt(4000, 1, 4900) == 4400
+    assert nxt(4800, 1, 4900) == 4900
+    # Capped at 14000 us.
+    assert nxt(13900, 3, 16000) == 14000
+    # A 4.6 ms word, checked every 0.9 ms after a miss: about 1 in 8 needs two.
+    cur, second_checks = 4000, 0
+    for i in range(400):
+        tries = 0
+        while cur + tries * 900 < 4600:
+            tries += 1
+        second_checks += i >= 100 and tries > 0
+        cur = nxt(cur, tries, cur + tries * 900)
+    assert second_checks <= 300 / 7
+    assert 4500 <= cur <= 5100

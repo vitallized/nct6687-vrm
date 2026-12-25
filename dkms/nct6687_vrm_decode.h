@@ -1,8 +1,8 @@
 /* PMBus raw → millisi. Integer arithmetic only.
  *
- * Kernel C and userspace Python (nct6687_vrm_decode.py) must return the same
- * values as tests/golden_vrm_decode.json. Host compile: tests/vrm_decode.c
- * with -DNCT_VRM_DECODE_HOST (no linux headers).
+ * One copy for the kernel and the /dev/port helper (nct6687_vrm_port.c).
+ * tests/golden_vrm_decode.json is the expected output. Host compile:
+ * tests/vrm_decode.c with -DNCT_VRM_DECODE_HOST (no linux headers).
  *
  * Software hist lives in nct6687_vrm_hist.h.
  */
@@ -265,7 +265,7 @@ static void nct_vrm_eff_update_n(bool* init, long* pout, long* pin,
 	*at_ms = now_ms;
 }
 
-/* No warm-up count, default window (host tests and older callers). */
+/* No warm-up count, default window. Host tests only. */
 static inline void nct_vrm_eff_update(bool* init, long* pout, long* pin,
 	unsigned long* at_ms, long sample_pout, long sample_pin,
 	unsigned long now_ms)

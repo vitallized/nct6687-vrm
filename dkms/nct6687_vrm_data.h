@@ -9,14 +9,13 @@
 #define NCT_VRM_NMETRIC 7 /* enum nct_vrm_metric in nct6687_vrm_decode.h */
 	bool vrm_enabled;
 	bool vrm_demand;
-	/* A reader of more than vrm_cpu asked since the last full sample. */
-	bool vrm_demand_full;
+	/* The sample about to run is for a reader of more than vrm_cpu. Set under
+	 * the session lock, before each session.
+	 */
+	bool vrm_want_full;
 	/* jiffies of the last full PAGE sample (all words + controller), 0 = none. */
 	unsigned long vrm_full_at;
-	/* jiffies a full reader last asked (claimed at a sample), 0 = never. */
-	unsigned long vrm_full_asked_at;
 	unsigned long vrm_last_updated;
-	unsigned long vrm_last_read;
 	/* Efficiency uses these, not the latest POUT/PIN words. */
 	bool vrm_eff_init;
 	long vrm_eff_pout_uw;
@@ -24,7 +23,6 @@
 	unsigned long vrm_eff_at_ms;
 	/* Samples in the average since its seed (warm-up, NCT_VRM_EFF_MIN_N). */
 	unsigned vrm_eff_n;
-	unsigned long vrm_read_gap;
 	unsigned vrm_fail_count;
 	/* PAGE 1 only. A GT miss backs off without slowing the CPU rail. */
 	unsigned vrm_gt_fails;
@@ -57,7 +55,6 @@
 	} vrm_rail[2];
 	/* Stock EC thermistor "VRM MOS" (temp3). Not a PAGE sample. */
 	bool vrm_mos_hist_init;
-	unsigned long vrm_mos_read_at;
 	long vrm_mos_min;
 	long vrm_mos_max;
 	/* READ_TEMPERATURE_2 (0x8E). Global controller die, not a PAGE slot. */
@@ -71,4 +68,5 @@
 	bool ec08_sa_valid;
 	long ec08_sa_mv;
 	bool ec08_flow_valid;
+	bool ec08_flow_hidden; /* not attached at probe: not published, not read */
 	long ec08_flow_ml_min;

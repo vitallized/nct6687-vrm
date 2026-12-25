@@ -6,15 +6,11 @@
  * (EC_io_lock in the kernel).
  *
  * Port select is the low two bits of 0x61. Baud for the transfer is 0x03.
- * after may be NULL. It runs only after a good body and the SMB disable,
- * before restore. A byte or word read here leaves EN set, so the restore
- * changes port and baud with the master on. Non-zero bails like a failed body.
+ * Every PMBus read belongs in body: one after the SMB disable would set EN
+ * again and change port and baud with the master on.
  *
  * NCT_VRM_MUX_FAIL_DISABLES — body failure writes 0x60=0 before on_fail
  * (port). Demand omits it so bus_recover still sees SMB enabled.
- * NCT_VRM_MUX_RESTORE_CHECKED — a good body's restore errors return
- * NCT_VRM_MUX_RESTORE. Without the flag both regs are written and errors
- * are ignored.
  * NCT_VRM_MUX_KEEP_FW — when the saved 0x61 already selects mux_sel, 0x61
  * and 0x62 are not written at all, so the transfer runs at the firmware's
  * speed and there is nothing to restore (HWiNFO 8.55 never writes them).
@@ -24,12 +20,12 @@
  * so the kernel can log what the firmware left there.
  *
  * SAVE does not call on_fail and does not restore (the read never landed).
- * ARM and BODY call on_fail, then a checked restore. A failed restore sets
+ * ARM and BODY call on_fail, then restore. A failed restore sets
  * vrm_mux_hold so the next cycle does not save the armed pair. A failed
  * 0x60=0 does not restore while EN may still be set. RESTORE is a good
  * body whose restore failed; on_fail is not called.
  *
- * Host tests set nct_vrm_host_reject_mux_restore. The checked restore then
+ * Host tests set nct_vrm_host_reject_mux_restore. The restore then
  * fails once rail 0 is valid, after a good PAGE sample. Absent in the kernel.
  */
 #ifndef NCT6687_VRM_MUX_H
@@ -50,8 +46,7 @@ enum nct_vrm_mux_phase {
 };
 
 #define NCT_VRM_MUX_FAIL_DISABLES 0x01
-#define NCT_VRM_MUX_RESTORE_CHECKED 0x02
-#define NCT_VRM_MUX_KEEP_FW 0x04
+#define NCT_VRM_MUX_KEEP_FW 0x02
 
 static void nct_vrm_mux_remember(struct nct6687_data* data, u8 cfg, u8 baud)
 {
@@ -116,31 +111,34 @@ static enum nct_vrm_mux_phase nct_vrm_mux_bail(struct nct6687_data* data,
 
 static enum nct_vrm_mux_phase nct_vrm_mux_cycle(struct nct6687_data* data,
 	unsigned mux_sel, int (*body)(struct nct6687_data* data, void* ctx),
-	int (*after)(struct nct6687_data* data, void* ctx),
 	int (*on_fail)(struct nct6687_data* data), void* ctx, unsigned flags)
 {
 	u8 cfg = 0, baud = 0;
-	bool held = data->vrm_mux_hold;
 	int rc;
 
 	/* A failed restore leaves port 0 / baud 0x03 in the registers. Reading
 	 * those back would make the next success restore the armed values.
 	 * Keep the pre-arm pair until a restore of that pair lands.
 	 */
+	data->vrm_mux_kept = false;
 	if (data->vrm_mux_hold) {
 		cfg = data->vrm_mux_cfg;
 		baud = data->vrm_mux_baud;
-	} else if (nct_vrm_esio_read(data, 4, 0x61, &cfg) ||
-		nct_vrm_esio_read(data, 4, 0x62, &baud)) {
-		return NCT_VRM_MUX_SAVE;
 	} else {
+		if (nct_vrm_esio_read(data, 4, 0x61, &cfg))
+			return NCT_VRM_MUX_SAVE;
+		data->vrm_mux_kept = (flags & NCT_VRM_MUX_KEEP_FW) &&
+			(cfg & 0x03) == (mux_sel & 3);
+		/* Nothing will write the speed then, so one look for the log is enough. */
+		baud = data->vrm_mux_seen_baud;
+		if (!(data->vrm_mux_kept && data->vrm_mux_seen) &&
+			nct_vrm_esio_read(data, 4, 0x62, &baud))
+			return NCT_VRM_MUX_SAVE;
 		data->vrm_mux_seen = true;
 		data->vrm_mux_seen_cfg = cfg;
 		data->vrm_mux_seen_baud = baud;
 	}
 
-	data->vrm_mux_kept = (flags & NCT_VRM_MUX_KEEP_FW) && !held &&
-		(cfg & 0x03) == (mux_sel & 3);
 	if ((!data->vrm_mux_kept &&
 		(nct_vrm_esio_write(data, 0x61, (cfg & ~0x03) | (mux_sel & 3)) ||
 		nct_vrm_esio_write(data, 0x62, 0x03))) ||
@@ -173,8 +171,6 @@ static enum nct_vrm_mux_phase nct_vrm_mux_cycle(struct nct6687_data* data,
 			return NCT_VRM_MUX_BODY;
 		}
 	}
-	if (after && after(data, ctx))
-		return nct_vrm_mux_bail(data, on_fail, cfg, baud, NCT_VRM_MUX_BODY);
 	if (nct_vrm_mux_restore(data, cfg, baud)) {
 		nct_vrm_mux_remember(data, cfg, baud);
 		return NCT_VRM_MUX_RESTORE;

@@ -1,7 +1,7 @@
 /*
  * Host compile of dkms/nct6687_vrm_mailbox.h — no linux headers, no .ko,
- * no /dev/port. pytest drives this against the same sequences as
- * tests/test_vrm_esio.py, and runs the real nct_vrm_sample_page against
+ * no /dev/port. pytest drives the mailbox ops (tests/test_vrm_mailbox.py)
+ * and runs the real nct_vrm_sample_page against
  * a fake PMBus device behind the fake eSIO window
  * (tests/golden_vrm_sample.json).
  *
@@ -61,14 +61,6 @@ static bool nct_vrm_claim_demand(struct nct6687_data* data)
 	return demanded;
 }
 
-static bool nct_vrm_claim_full(struct nct6687_data* data)
-{
-	bool full = data->vrm_demand_full;
-
-	data->vrm_demand_full = false;
-	return full;
-}
-
 static unsigned host_fast;
 
 static unsigned nct_vrm_fast_mode(void)
@@ -89,6 +81,12 @@ static bool nct_vrm_mux_keep_fw(void)
 static unsigned long nct_vrm_eff_tau_ms(void)
 {
 	return 10000;
+}
+
+static void nct_vrm_warn_open_poll(u8 quick, u8 real)
+{
+	(void)quick;
+	(void)real;
 }
 
 static unsigned host_shortcuts_warned;
@@ -174,10 +172,10 @@ static void usage(void)
 		"                   [--byte CMD=VAL]... [--word CMD=VAL]...\n"
 		"                   [--fail KIND:CMD=STS]... [--page-readback VAL]\n"
 		"                   sample_page ADDR PAGE VOUT_EXP\n"
-		"       vrm_mailbox [--now J] [--hz J] [--floor J] [--last-read J]\n"
-		"                   [--last-updated J] [--fails N] [--read-gap J]\n"
+		"       vrm_mailbox [--now J] [--hz J] [--floor J]\n"
+		"                   [--last-updated J] [--fails N]\n"
 		"                   [--demand] [--cpu-valid] [--gt] [--reject-mux-restore]\n"
-		"                   [--fail-nth KIND:CMD=N] [--then-now J] [--then-last-read J]\n"
+		"                   [--fail-nth KIND:CMD=N] [--then-now J]\n"
 		"                   demand ADDR\n"
 		"       vrm_mailbox [--cfg61 HEX] [--cfg62 HEX] [--byte CMD=VAL]...\n"
 		"                   [--word CMD=VAL]... [--reject-mux-restore] [--mux-recover]\n"
@@ -399,17 +397,13 @@ int main(int argc, char** argv)
 	int op;
 	unsigned long demand_hz = 1000;
 	unsigned long demand_floor = 20;
-	unsigned long demand_last_read = 0;
 	unsigned long demand_last_updated = 0;
-	unsigned long demand_gap = 0;
 	unsigned demand_fails = 0;
 	int demand_on = 0;
-	int force_floor = 0;
 	int cpu_valid = 0;
 	int sample_gt = 0;
 	int mux_recover = 0;
 	unsigned long then_now = 0;
-	unsigned long then_last_read = 0;
 	int have_then = 0;
 	int then_full = 0;
 
@@ -472,22 +466,16 @@ int main(int argc, char** argv)
 		} else if (!strcmp(argv[i], "--then-now") && i + 1 < argc) {
 			then_now = strtoul(argv[++i], NULL, 0);
 			have_then = 1;
-		} else if (!strcmp(argv[i], "--then-last-read") && i + 1 < argc) {
-			then_last_read = strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--now") && i + 1 < argc) {
 			demand_now = strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--hz") && i + 1 < argc) {
 			demand_hz = strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--floor") && i + 1 < argc) {
 			demand_floor = strtoul(argv[++i], NULL, 0);
-		} else if (!strcmp(argv[i], "--last-read") && i + 1 < argc) {
-			demand_last_read = strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--last-updated") && i + 1 < argc) {
 			demand_last_updated = strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--fails") && i + 1 < argc) {
 			demand_fails = (unsigned)strtoul(argv[++i], NULL, 0);
-		} else if (!strcmp(argv[i], "--read-gap") && i + 1 < argc) {
-			demand_gap = strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--demand")) {
 			demand_on = 1;
 		} else if (!strcmp(argv[i], "--fast") && i + 1 < argc) {
@@ -500,10 +488,8 @@ int main(int argc, char** argv)
 			data.vrm_full_at = strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--then-full")) {
 			then_full = 1;
-		} else if (!strcmp(argv[i], "--full-asked-at") && i + 1 < argc) {
-			data.vrm_full_asked_at = strtoul(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--want-full")) {
-			data.vrm_demand_full = true;
+			data.vrm_want_full = true;
 		} else if (!strcmp(argv[i], "--rail") && i + 1 < argc) {
 			/* Previous published CPU rail, enum nct_vrm_metric order: VOUT,VIN,IOUT,POUT,TEMP,IIN,PIN. */
 			char* q = argv[++i];
@@ -514,8 +500,6 @@ int main(int argc, char** argv)
 				if (*q == ',')
 					q++;
 			}
-		} else if (!strcmp(argv[i], "--force-floor")) {
-			force_floor = 1;
 		} else if (!strcmp(argv[i], "--cpu-valid")) {
 			cpu_valid = 1;
 		} else if (!strcmp(argv[i], "--gt")) {
@@ -649,22 +633,17 @@ int main(int argc, char** argv)
 		}
 		data.vrm_enabled = true;
 		data.vrm_demand = demand_on;
-		data.vrm_last_read = demand_last_read;
 		data.vrm_last_updated = demand_last_updated;
 		data.vrm_fail_count = demand_fails;
-		data.vrm_read_gap = demand_gap;
 		data.vrm_rail[0].valid = cpu_valid;
 		pmbus_dev = 1;
 		before = nlog;
-		res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt,
-			force_floor);
+		res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt);
 		if (have_then) {
 			demand_now = then_now;
-			data.vrm_last_read = then_last_read;
 			data.vrm_demand = true;
-			data.vrm_demand_full = then_full;
-			res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt,
-				force_floor);
+			data.vrm_want_full = then_full;
+			res = nct_vrm_demand_session(&data, demand_hz, demand_floor, a, -10, sample_gt);
 		}
 		printf("io=%d\n", nlog > before);
 		printf("sampled=%d\n", (int)res);
@@ -673,7 +652,6 @@ int main(int argc, char** argv)
 		printf("cpu_valid=%d\n", data.vrm_rail[0].valid ? 1 : 0);
 		printf("gt_valid=%d\n", data.vrm_rail[1].valid ? 1 : 0);
 		printf("demand=%d\n", data.vrm_demand ? 1 : 0);
-		printf("read_gap=%lu\n", data.vrm_read_gap);
 		printf("last_updated=%lu\n", data.vrm_last_updated);
 		printf("vout=%ld\n", data.vrm_rail[0].val[NCT_VRM_VOUT]);
 		printf("ctrl_valid=%d\n", data.vrm_ctrl_valid ? 1 : 0);
@@ -703,7 +681,6 @@ int main(int argc, char** argv)
 		}
 		printf("pm_ops=%d\n", pm_nops);
 		printf("full_at=%lu\n", data.vrm_full_at);
-		printf("want_full=%d\n", data.vrm_demand_full ? 1 : 0);
 		{
 			int m;
 
@@ -727,12 +704,12 @@ int main(int argc, char** argv)
 			return 2;
 		}
 		pmbus_dev = 1;
-		phase = nct_vrm_mux_cycle(&data, sel, nct_vrm_mux_probe_body, NULL,
-			nct_vrm_recover, &job, NCT_VRM_MUX_RESTORE_CHECKED);
+		phase = nct_vrm_mux_cycle(&data, sel, nct_vrm_mux_probe_body,
+			nct_vrm_recover, &job, 0);
 		if (mux_recover) {
 			nct_vrm_host_reject_mux_restore = 0;
-			phase = nct_vrm_mux_cycle(&data, sel, nct_vrm_mux_probe_body, NULL,
-				nct_vrm_recover, &job, NCT_VRM_MUX_RESTORE_CHECKED);
+			phase = nct_vrm_mux_cycle(&data, sel, nct_vrm_mux_probe_body,
+				nct_vrm_recover, &job, 0);
 		}
 		printf("phase=%d\n", (int)phase);
 		printf("restore_failed=%d\n", phase == NCT_VRM_MUX_RESTORE);

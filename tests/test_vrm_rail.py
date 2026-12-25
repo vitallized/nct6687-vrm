@@ -11,19 +11,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-import pytest
-
 METRICS = ("vout", "vin", "iout", "pout", "temp", "iin", "pin")
-
-
-@pytest.fixture(scope="session")
-def c_decode_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    out = tmp_path_factory.mktemp("vrm_rail") / "vrm_decode"
-    src = Path(__file__).with_name("vrm_decode.c")
-    subprocess.check_call(
-        ["cc", "-Wall", "-Werror", "-DNCT_VRM_DECODE_HOST", "-o", str(out), str(src)]
-    )
-    return out
 
 
 def _rail(c_decode_bin: Path, *samples: tuple[int, int, int, int, int]) -> dict:
@@ -299,16 +287,6 @@ def test_hist_hides_until_the_live_value_is_back(c_decode_bin: Path) -> None:
     assert published("1", "1") == "1"
 
 
-def test_mos_milli_matches_stock_half_degree(c_decode_bin: Path) -> None:
-    # 36 °C and the 0.5 °C fraction bit. Negative byte 0xFB is -5 °C.
-    assert subprocess.check_output(
-        [str(c_decode_bin), "mos_milli", "36", "0x80"], text=True
-    ).strip() == "36500"
-    assert subprocess.check_output(
-        [str(c_decode_bin), "mos_milli", "0xfb", "0"], text=True
-    ).strip() == "-5000"
-
-
 def test_ctrl_seeds_current_and_tracks_signed_temp(c_decode_bin: Path) -> None:
     out = subprocess.check_output(
         [str(c_decode_bin), "ctrl_seq", "35000", "37000", "34000"], text=True
@@ -326,58 +304,3 @@ def test_mos_seeds_and_tracks_signed_temp(c_decode_bin: Path) -> None:
 
 def test_mos_first_negative_seeds(c_decode_bin: Path) -> None:
     assert _mos(c_decode_bin, -5000, 1000) == (1, -5000, 1000)
-
-
-# sensors prints these from the hwmon filename. Banned names are the ones
-# that would print in the wrong order, alias a fan pwm, or are not published.
-_PUBLISHED_NEED = (
-    "power1_input_lowest",
-    "power1_input_highest",
-    "power3_input_lowest",
-    "power3_input_highest",
-    "pwm9_label",
-    "temp3_min",
-    "temp3_max",
-    "temp20_min",
-    "temp20_max",
-    "in24_input",
-    "in24_label",
-    "flow1_input",
-    "flow1_label",
-)
-_PUBLISHED_BANNED = (
-    "power1_min",
-    "power1_max",
-    "power3_min",
-    "pwm10",
-    "humidity1",
-    "pwm9_enable",
-)
-
-
-def _attr_names(c_decode_bin: Path) -> set[str]:
-    """Published hwmon filenames from `vrm_decode attr_names`."""
-    lines = subprocess.check_output(
-        [str(c_decode_bin), "attr_names"], text=True
-    ).splitlines()
-    names = [line for line in lines if line]
-    assert names
-    assert len(names) == len(set(names))
-    return set(names)
-
-
-def test_sensors_prints_pout_low_then_high_and_mos_hist(c_decode_bin: Path) -> None:
-    """sensors labels come from the published hwmon filename, not stored min/max.
-
-    The name list is the host contract (`vrm_decode attr_names`). Rail and MOS
-    hist values stay on rail_seq and mos_seq.
-    """
-    names = _attr_names(c_decode_bin)
-    missing = [n for n in _PUBLISHED_NEED if n not in names]
-    assert not missing
-    banned = [
-        n
-        for n in names
-        if any(n == b or n.startswith(b + "_") for b in _PUBLISHED_BANNED)
-    ]
-    assert not banned

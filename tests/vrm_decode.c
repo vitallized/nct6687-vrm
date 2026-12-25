@@ -1,16 +1,13 @@
 /*
  * Host compile of dkms/nct6687_vrm_decode.h — no linux headers, no .ko.
  * pytest drives this against tests/golden_vrm_decode.json, and drives the
- * rail slot (nct_vrm_rail_apply) through rail_seq. attr_names prints the
- * published hwmon filenames from tests/vrm_attr_names.h.
+ * rail slot (nct_vrm_rail_apply) through rail_seq.
  *
  *   cc -Wall -Werror -DNCT_VRM_DECODE_HOST -o vrm_decode tests/vrm_decode.c
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include "vrm_attr_names.h"
 
 #define NCT_VRM_DECODE_HOST 1
 
@@ -42,7 +39,6 @@ static void usage(void)
 		"       vrm_decode sweep_ec08\n"
 		"       vrm_decode rail_seq VOUT,VIN,IOUT,POUT,TEMP,IIN,PIN...\n"
 		"       vrm_decode mos_seq MILLI_C...\n"
-		"       vrm_decode mos_milli WHOLE FRAC\n"
 		"       vrm_decode publish_hist LIVE READY\n"
 		"       vrm_decode cpu_full VOUT VIN IOUT IIN POUT PIN\n"
 		"       vrm_decode eff_converge\n"
@@ -50,8 +46,7 @@ static void usage(void)
 		"       vrm_decode eff_reset\n"
 		"       vrm_decode eff_hold\n"
 		"       vrm_decode sweep_rigor\n"
-		"       vrm_decode ctrl_seq MILLI_C...\n"
-		"       vrm_decode attr_names\n");
+		"       vrm_decode ctrl_seq MILLI_C...\n");
 }
 
 /* Apply each PAGE sample to one fresh rail slot; print the slot. */
@@ -330,13 +325,6 @@ int main(int argc, char** argv)
 {
 	const char* fn;
 
-	if (argc == 2 && !strcmp(argv[1], "attr_names")) {
-		const char* const* name;
-
-		for (name = nct_vrm_published_attr_names; *name; name++)
-			printf("%s\n", *name);
-		return 0;
-	}
 	if (argc == 2 && !strcmp(argv[1], "rail_lite_uninit")) {
 		struct nct_vrm_rail r;
 		long full[NCT_VRM_NMETRIC] = { 1250, 12100, 15000, 20000000L, 250000, -100, -1000000L };
@@ -505,11 +493,6 @@ int main(int argc, char** argv)
 	}
 	if (argc == 4 && !strcmp(argv[1], "publish_hist")) {
 		printf("%d\n", nct_vrm_publish_hist(atoi(argv[2]), atoi(argv[3])) ? 1 : 0);
-		return 0;
-	}
-	if (argc == 4 && !strcmp(argv[1], "mos_milli")) {
-		printf("%ld\n", nct_vrm_mos_milli((unsigned)strtoul(argv[2], NULL, 0),
-			(unsigned)strtoul(argv[3], NULL, 0)));
 		return 0;
 	}
 	if (argc >= 2 && !strcmp(argv[1], "ctrl_seq")) {

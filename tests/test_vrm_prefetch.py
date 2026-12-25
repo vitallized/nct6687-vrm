@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 
 @pytest.fixture(scope="module")
-def prefetch_bin(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
-    out = tmp_path_factory.mktemp("vrm_prefetch") / "vrm_prefetch"
-    src = Path(__file__).with_name("vrm_prefetch.c")
-    subprocess.check_call(
-        ["cc", "-Wall", "-Werror", "-Wno-unused-function", "-o", str(out), str(src)]
-    )
+def prefetch_bin(build_c: Callable[..., Path]) -> dict[str, str]:
+    out = build_c("vrm_prefetch")
     text = subprocess.check_output([str(out)], text=True)
     got: dict[str, str] = {}
     for line in text.splitlines():
@@ -105,8 +102,17 @@ def test_idle_is_three_intervals_after_the_last_burst(prefetch_bin: dict[str, st
 
 
 def test_pace_change_relocks_after_two_matching_gaps(prefetch_bin: dict[str, str]) -> None:
-    assert prefetch_bin["pace_miss"] == "now 0"
+    # One early read may be a second reader, so the 1000 ms lock stays; the
+    # sample is 40 ms old, so there is nothing to refresh either.
+    assert prefetch_bin["pace_miss"] == "none 0"
     assert prefetch_bin["pace_miss_interval"] == "1000"
     assert prefetch_bin["pace_adopt"] == "now 130"
     assert prefetch_bin["pace_adopt_interval"] == "250"
     assert prefetch_bin["pace_lock"] == "later 130"
+
+
+def test_a_read_that_lost_the_race_for_the_lock_keeps_the_rhythm(
+    prefetch_bin: dict[str, str],
+) -> None:
+    assert prefetch_bin["race"] == "none 0"
+    assert prefetch_bin["race_stable"] == "1"

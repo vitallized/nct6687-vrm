@@ -22,25 +22,6 @@ IDX = BASE + 5
 DAT = BASE + 6
 
 
-@pytest.fixture(scope="session")
-def c_mailbox_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    out = tmp_path_factory.mktemp("vrm_mailbox") / "vrm_mailbox"
-    src = Path(__file__).with_name("vrm_mailbox.c")
-    subprocess.check_call(
-        [
-            "cc",
-            "-Wall",
-            "-Werror",
-            "-Wno-unused-function",
-            "-DNCT_VRM_MAILBOX_HOST",
-            "-o",
-            str(out),
-            str(src),
-        ]
-    )
-    return out
-
-
 @pytest.fixture(autouse=True)
 def no_dev_port(monkeypatch: pytest.MonkeyPatch) -> None:
     real_open = os.open

@@ -170,16 +170,6 @@ static void nct_vrm_ctrl_note(bool* valid, bool* init, long* cur, long* min,
 	*valid = true;
 }
 
-/* Stock temp register: signed °C in the low byte, 0.5 °C in bit 7 of the next. */
-static long nct_vrm_mos_milli(unsigned whole, unsigned frac)
-{
-	int value = (int)(whole & 0xff);
-
-	if (value >= 128)
-		value -= 256;
-	return (long)value * 1000L + (500L * ((frac >> 7) & 1));
-}
-
 /* Stock VRM MOS temp3. Signed, same rule as PAGE TEMP. */
 static void nct_vrm_mos_note(bool* init, long* min, long* max, long milli_c)
 {

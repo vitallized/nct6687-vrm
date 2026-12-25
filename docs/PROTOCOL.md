@@ -25,7 +25,23 @@ Ports **2/3** have hung this EC in testing — do not use them.
 
 START: write `EN` (`0x80`) to ctrl `0x60`, then `EN|START` (`0xC0`) 20 µs later (with `vrm_fast` bit 16, only the `EN|START` write; `EN` is already set), and wait until bit `0x40` reads back `0`. Status at page 4 index `0x03` must then be `0`.
 
-Clear: before each transaction the driver sets bit `0x08` (CLEAR) in ctrl `0x60` and writes it back off straight away, without waiting. `vrm_fast` bit 8 skips the pulse after a transaction that ended with status 0.
+Clear: before each transaction the driver sets bit `0x08` (CLEAR) in ctrl `0x60` and writes it back off straight away, without waiting. `vrm_fast` bit 8 skips the pulse after a transaction that ended with status 0. Each transaction also starts by writing `0xFF` to status bytes `0x03` and `0x04`; bit 32 skips that in the same case.
+
+**Cost.** One port access takes about 6 µs on MS-7D89 (323 of them in a 1.98 ms sample, 60 samples, 2026-12-24), and a register needs four. Fewer accesses is the only way to make a refresh cheaper.
+
+**What the window accepts** (MS-7D89, EC firmware 1.0 build 11/01/22, tested 2026-12-24 with the module unloaded; 500 reads of fixed registers and 840 of live ones per method). Every access costs 5.9 to 6.3 µs, a register read 23.9 µs.
+
+| Sequence | Result |
+|---|---|
+| `0xFF`, page, index, data | works |
+| page, index, data (no `0xFF`) | the page is not taken: the register opened before is read again |
+| `0xFF`, page and index in one 16-bit write | wrong |
+| page and index in one 16-bit write | wrong |
+| index, data (page left open) | the index is not taken either |
+| data only | the open register again; it does not step to the next one |
+| data written again to the open register | works |
+
+So opening a register always costs three accesses, and after that it can be read or written again for one. `vrm_fast` bit 64 uses that for the START check.
 
 A read word is proto `0x83`, the 7-bit address shifted left one into `0x65`, the command in `0x66`, then the low byte at `0xB0` and the high byte at `0xB1`. The page port is idle only at `0xFF`. The driver holds `EC_io_lock`, so when the port is not `0xFF` it writes `0xFF` at once and gives up after about 1 ms; it writes `0xFF` again after each access.
 
@@ -47,14 +63,14 @@ What we use on MS-7D89:
 
 | Reg | Format used here |
 |-----|------------------|
-| VOUT `0x8B` | If `VOUT_MODE` mode bits = Direct (`0x40` → mode 2): treat raw as **mV** (R=3 style). Else LINEAR16 using mode N or `vrm_vout_exp`. Helpers: `nct_vrm_decode_vout_mv` / `decode_vout_mv`. |
-| VIN `0x88` | Direct **10 mV/LSB** via `nct_vrm_decode_vin_mv` / `decode_vin_mv` (`raw * 10` → mV), i.e. m=1, b=0, R=2 style. |
-| POUT `0x96`, TEMP `0x8D` | LINEAR11 via `nct_vrm_linear11_milli` / `linear11_milli` (integer millisi on this board). |
-| IOUT `0x8C` | Always `READ_IOUT`, Direct **0.1 A/LSB**, via `nct_vrm_decode_iout_ma` / `decode_iout_ma` (`raw * 100` → mA). |
-| IIN `0x89` | `READ_IIN`, Direct **0.01 A/LSB**, via `nct_vrm_decode_iin_ma` / `decode_iin_ma` (`raw * 10` → mA). |
-| PIN `0x97` | `READ_PIN`, Direct **1 W/LSB**, two's complement, via `nct_vrm_decode_pin_uw` / `decode_pin_uw` (`nct_vrm_i16(raw) * 1000000` → µW). `0xFFFF` is −1 W. A negative IOUT, IIN, POUT, or PIN, and a TEMP (`0x8D`) or controller temperature (`0x8E`) above 200 °C, is not published (last published value kept) and is noted with `pr_warn_ratelimited`. Efficiency skips that sample. |
+| VOUT `0x8B` | If `VOUT_MODE` mode bits = Direct (`0x40` → mode 2): treat raw as **mV** (R=3 style). Else LINEAR16 using mode N or `vrm_vout_exp`. Helpers: `nct_vrm_decode_vout_mv`. |
+| VIN `0x88` | Direct **10 mV/LSB** via `nct_vrm_decode_vin_mv` (`raw * 10` → mV), i.e. m=1, b=0, R=2 style. |
+| POUT `0x96`, TEMP `0x8D` | LINEAR11 via `nct_vrm_linear11_milli` (integer millisi on this board). |
+| IOUT `0x8C` | Always `READ_IOUT`, Direct **0.1 A/LSB**, via `nct_vrm_decode_iout_ma` (`raw * 100` → mA). |
+| IIN `0x89` | `READ_IIN`, Direct **0.01 A/LSB**, via `nct_vrm_decode_iin_ma` (`raw * 10` → mA). |
+| PIN `0x97` | `READ_PIN`, Direct **1 W/LSB**, two's complement, via `nct_vrm_decode_pin_uw` (`nct_vrm_i16(raw) * 1000000` → µW). `0xFFFF` is −1 W. A negative IOUT, IIN, POUT, or PIN, and a TEMP (`0x8D`) or controller temperature (`0x8E`) above 200 °C, is not published (last published value kept) and is noted with `pr_warn_ratelimited`. Efficiency skips that sample. |
 
-Sample order is VOUT, IOUT, POUT, PIN, IIN, VIN, TEMP, so the words that are compared with each other are read back to back and the slow ones come last. PAGE temperature is `0x8D`. `READ_TEMPERATURE_2` (`0x8E`, controller die) is one extra word per demand session, global, not per PAGE. `READ_TEMPERATURE_3` (`0x8F`) is not sampled. The words are separate commands and are not one snapshot. Efficiency is `nct_vrm_efficiency_pcm` / `efficiency_pcm`: `POUT/PIN` as milli-percent, 100% when output power is at least input power, and 0 when either power is not positive. That cap is 100% when output is at least input, not a second read. `nct_vrm_efficiency_pwm` / `efficiency_pwm` maps that to a count for read-only `pwm9`. libsensors 3.6.2 `get_type_scaling` returns `int`, so its 2.55 pwm factor is 2 and `sensors` prints count/2. 100% is 200. `pwm10` is not used: that build copies only four characters of a pwm filename, so `pwm10` would alias fan `pwm1`.
+Sample order is VOUT, IOUT, POUT, PIN, IIN, VIN, TEMP, so the words that are compared with each other are read back to back and the slow ones come last. PAGE temperature is `0x8D`. `READ_TEMPERATURE_2` (`0x8E`, controller die) is one extra word per demand session, global, not per PAGE. `READ_TEMPERATURE_3` (`0x8F`) is not sampled. The words are separate commands and are not one snapshot. Efficiency is `nct_vrm_efficiency_pcm`: `POUT/PIN` as milli-percent, 100% when output power is at least input power, and 0 when either power is not positive. That cap is 100% when output is at least input, not a second read. `nct_vrm_efficiency_pwm` maps that to a count for read-only `pwm9`. libsensors 3.6.2 `get_type_scaling` returns `int`, so its 2.55 pwm factor is 2 and `sensors` prints count/2. 100% is 200. `pwm10` is not used: that build copies only four characters of a pwm filename, so `pwm10` would alias fan `pwm1`.
 
 HWiNFO 8.55 decodes this family (its ids for RAA229130, RAA229131, RAA229132 and ISL69269 share one path) the way the driver does: VOUT is the raw word in mV, VIN raw × 10 mV, IOUT raw × 0.1 A, IIN raw × 0.01 A, and the temperatures raw °C. It takes POUT and PIN alike as the raw word in watts. The driver decodes POUT and the temperatures as LINEAR11, which gives the same number for a raw word of 0 to 1023; from 1024 to 2047 LINEAR11 reads negative, which the driver does not publish. HWiNFO also drops words the driver would show: a POUT or PIN above 500, a temperature above 200, an IOUT or IIN of `0xFD00` or more, and a VOUT or VIN below 11 or above `0xFFEF`. Of those the driver keeps only the temperature limit. It leaves out the 500 W cap on purpose, since an unlocked desktop part can draw more than that through one VR.
 

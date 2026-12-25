@@ -14,13 +14,8 @@ import pytest
 
 
 @pytest.fixture(scope="session")
-def sweep(tmp_path_factory: pytest.TempPathFactory) -> str:
-    out = tmp_path_factory.mktemp("vrm_rigor") / "vrm_decode"
-    src = Path(__file__).with_name("vrm_decode.c")
-    subprocess.check_call(
-        ["cc", "-Wall", "-Werror", "-DNCT_VRM_DECODE_HOST", "-o", str(out), str(src)]
-    )
-    return subprocess.check_output([str(out), "sweep_rigor"], text=True)
+def sweep(c_decode_bin: Path) -> str:
+    return subprocess.check_output([str(c_decode_bin), "sweep_rigor"], text=True)
 
 
 def _line(sweep: str, key: str) -> str:

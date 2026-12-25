@@ -1,8 +1,7 @@
 /* VRM demand session: one PAGE attempt, or a skip.
  *
  * Caller does not hold EC_io_lock. The session takes it only when a sample
- * is due. A demand stamps vrm_last_read here, after the gap is captured, so
- * the gap is the previous demand, never a synthetic HZ.
+ * is due.
  *
  * The eSIO save/arm/enable/body/disable/restore window is nct_vrm_mux_cycle.
  * Due-check, the EC lock, fail_count, the GT page, rail_apply, and recover
@@ -28,7 +27,6 @@ static void nct_vrm_ec_lock(struct nct6687_data* data);
 static void nct_vrm_ec_unlock(struct nct6687_data* data);
 static void nct_vrm_warn_recover(void);
 static bool nct_vrm_claim_demand(struct nct6687_data* data);
-static bool nct_vrm_claim_full(struct nct6687_data* data);
 static unsigned nct_vrm_fast_mode(void);
 /* vrm_mux_keep: NCT_VRM_MUX_KEEP_FW for the demand cycle. */
 static bool nct_vrm_mux_keep_fw(void);
@@ -52,17 +50,11 @@ struct nct_vrm_fail_note {
 /* Kernel logs it, ratelimited. Host tests record it. */
 static void nct_vrm_warn_fail(const struct nct_vrm_fail_note* n);
 
-/* While only vrm_cpu is read, a full sample (every word, the controller
- * temperature, efficiency, GT) still runs this often; the samples between
- * read VOUT, IOUT and POUT only.
+/* A full sample (every word, the controller temperature, efficiency, GT) is
+ * taken for the reader that shows those (vrm_want_full), and at least this
+ * often. The samples between read VOUT, IOUT and POUT only, for vrm_cpu.
  */
 #define NCT_VRM_FULL_EVERY(hz) (2 * (hz))
-/* A full reader (hwmon channels, vrm_cpu_full) seen this recently keeps
- * every sample full, so the values it shows come from one moment (a lite
- * sample's POUT next to a 2 s old PIN read as POUT > PIN).
- */
-#define NCT_VRM_FULL_HOLD(hz) (5 * (hz))
-
 /* First fail stays ~HZ/4; then HZ, 2*HZ, cap 8*HZ. fails==0 uses the
  * first-fail slot so a cold invalid cache still retries at HZ/4.
  */
@@ -77,37 +69,18 @@ static unsigned long nct_vrm_fail_interval(unsigned fails, unsigned long hz)
 	return 8 * hz;
 }
 
-/* Background is 1 Hz. Demand after idle or first-ever uses the 20 ms floor,
- * not 1 Hz just because last_read is 0 or the gap is already >= 1 s.
- * Invalid uses the fail interval even on demand.
+/* Background is 1 Hz. A demand was already paced by the prefetch rhythm, so
+ * only the 20 ms floor applies here. (It used to wait for the gap between
+ * reads as well, but the cache is always one sample younger than that gap, so
+ * the rule dropped refreshes a reader was waiting for.) An invalid cache uses
+ * the fail interval even on demand.
  */
-static bool nct_vrm_should_sample(bool valid, bool demanded, bool last_read_set,
-	unsigned long gap, unsigned long last_updated_age, unsigned long hz,
-	unsigned long floor, unsigned fails, bool force_floor)
+static bool nct_vrm_should_sample(bool valid, bool demanded, unsigned long age,
+	unsigned long hz, unsigned long floor, unsigned fails)
 {
-	unsigned long interval;
-
 	if (!valid)
-		interval = nct_vrm_fail_interval(fails, hz);
-	else if (!demanded)
-		interval = hz;
-	/* force_floor is the prefetch timer. It is aimed just under 1 s, and
-	 * the cache is one sample (~70 ms) younger than the gap, so the gap
-	 * rule below would skip it every time. The 20 ms floor still applies.
-	 * Fail backoff above is unchanged.
-	 */
-	else if (force_floor || !last_read_set || gap >= hz)
-		interval = floor;
-	else if (gap > floor)
-		interval = gap;
-	else
-		interval = floor;
-
-	/* Equal counts. last_updated and last_read are both jiffies, a few port
-	 * writes apart, so a steady poll sees age == gap. Strict > skips that
-	 * read and the next one samples, which is half the poll rate.
-	 */
-	return last_updated_age >= interval;
+		return age >= nct_vrm_fail_interval(fails, hz);
+	return age >= (demanded ? floor : hz);
 }
 
 static int nct_vrm_bus_recover(struct nct6687_data* data)
@@ -254,14 +227,13 @@ enum nct_vrm_sample_res {
  * (including mux restore); NONE when skipped or failed.
  */
 static enum nct_vrm_sample_res nct_vrm_demand_session(struct nct6687_data* data,
-	unsigned long hz, unsigned long floor, u8 addr, int vout_exp, bool sample_gt,
-	bool force_floor)
+	unsigned long hz, unsigned long floor, u8 addr, int vout_exp, bool sample_gt)
 {
 	struct nct_vrm_rail* cpu = &data->vrm_rail[0];
 	struct nct_vrm_rail* gt = &data->vrm_rail[1];
 	struct nct_vrm_demand_job job;
-	unsigned long now, gap, age;
-	bool demanded, last_read_set;
+	unsigned long now, age;
+	bool demanded;
 	enum nct_vrm_mux_phase phase;
 
 	if (!data->vrm_enabled)
@@ -270,33 +242,20 @@ static enum nct_vrm_sample_res nct_vrm_demand_session(struct nct6687_data* data,
 	demanded = nct_vrm_claim_demand(data);
 
 	now = nct_vrm_now();
-	last_read_set = data->vrm_last_read != 0;
-	gap = last_read_set ? now - data->vrm_last_read : 0;
 	age = data->vrm_last_updated ? now - data->vrm_last_updated : ~0UL;
-	if (demanded) {
-		data->vrm_read_gap = gap;
-		data->vrm_last_read = now;
-	}
-
-	if (!nct_vrm_should_sample(cpu->valid, demanded, last_read_set, gap, age,
-			hz, floor, data->vrm_fail_count, force_floor))
+	if (!nct_vrm_should_sample(cpu->valid, demanded, age, hz, floor, data->vrm_fail_count))
 		return NCT_VRM_SAMPLE_NONE;
 
 	job.addr = addr;
 	job.vout_exp = vout_exp;
 	job.sample_gt = sample_gt;
 	job.hz = hz;
-	/* Claimed only when sampling, so a skipped session does not drop it. */
-	if (nct_vrm_claim_full(data))
-		data->vrm_full_asked_at = now ? now : 1;
-	job.lite = demanded && cpu->valid && data->vrm_full_at &&
-		now - data->vrm_full_at < NCT_VRM_FULL_EVERY(hz) &&
-		(!data->vrm_full_asked_at || now - data->vrm_full_asked_at >= NCT_VRM_FULL_HOLD(hz));
+	job.lite = demanded && cpu->valid && data->vrm_full_at && !data->vrm_want_full &&
+		now - data->vrm_full_at < NCT_VRM_FULL_EVERY(hz);
 	nct_vrm_ec_lock(data);
 	nct_vrm_win_session(true, nct_vrm_fast_mode());
-	phase = nct_vrm_mux_cycle(data, 0, nct_vrm_demand_body, NULL,
-		nct_vrm_demand_fail, &job, NCT_VRM_MUX_RESTORE_CHECKED |
-		(nct_vrm_mux_keep_fw() ? NCT_VRM_MUX_KEEP_FW : 0));
+	phase = nct_vrm_mux_cycle(data, 0, nct_vrm_demand_body,
+		nct_vrm_demand_fail, &job, nct_vrm_mux_keep_fw() ? NCT_VRM_MUX_KEEP_FW : 0);
 	nct_vrm_win_session(false, 0);
 	/* Reset the fail count only after the PAGE sample and the mux restore
 	 * both succeed. A failed restore drops the cache so backoff applies.

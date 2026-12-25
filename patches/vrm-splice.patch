@@ -18,7 +18,7 @@
  	bool valid;					/* true if following fields are valid */
  	unsigned long last_updated; /* In jiffies */
  
-@@ -643,24 +647,57 @@
+@@ -643,24 +647,61 @@
  	enum kinds kind;
  };
  
@@ -70,6 +70,10 @@
 +	mutex_unlock(&data->EC_io_lock);
 +}
 +
++/* Does anyone read this channel? In nct6687_vrm.inc.c. */
++static bool nct6687_channel_wanted(struct nct6687_data *data,
++				   enum hwmon_sensor_types type, int channel);
++
  static u16 nct6687_read16(struct nct6687_data *data, u16 reg)
  {
 -	return (nct6687_read(data, reg) << 8) | nct6687_read(data, reg + 1);
@@ -80,7 +84,7 @@
  }
  
  static void nct6687_write(struct nct6687_data *data, u16 address, u16 value)
-@@ -668,10 +705,12 @@
+@@ -668,10 +709,12 @@
  	u8 page = (u8)(address >> 8);
  	u8 index = (u8)(address & 0xFF);
  
@@ -93,8 +97,12 @@
  }
  
  static bool nct6687_uses_msi_fan_curve(int index)
-@@ -758,8 +797,13 @@
- 		if (!NCT6687_TEMP_ENABLED(i))
+@@ -755,11 +798,16 @@
+ 		s32 half;
+ 		s32 temperature;
+ 
+-		if (!NCT6687_TEMP_ENABLED(i))
++		if (!NCT6687_TEMP_ENABLED(i) || !nct6687_channel_wanted(data, hwmon_temp, i))
  			continue;
  
 -		value = (s8)nct6687_read(data, NCT6687_REG_TEMP(i));
@@ -109,7 +117,7 @@
  		temperature = (value * 1000) + (500 * half);
  
  		data->temperature[i] = temperature;
-@@ -777,9 +821,13 @@
+@@ -777,9 +825,16 @@
  	/* Measured voltages and limits */
  	for (index = 0; index < NCT6687_NUM_REG_VOLTAGE; index++) {
  		const struct voltage_reg *input = nct6687_layout.voltage[index];
@@ -119,6 +127,9 @@
 +		u16 raw_hi, raw_lo;
 +		s16 high, low, value;
 +
++		if (!nct6687_channel_wanted(data, hwmon_in, index))
++			continue;
++
 +		nct6687_read_pair(data, NCT6687_REG_VOLTAGE(input->reg), &raw_hi, &raw_lo);
 +		high = raw_hi * 16;
 +		low = raw_lo >> 4;
@@ -126,7 +137,25 @@
  		/*
  		 * value (max 4095) * multiplier (12 for +12V rail) reaches
  		 * ~49140 mV, which overflows s16. Use s32 to keep rail values
-@@ -833,27 +881,19 @@
+@@ -811,7 +866,7 @@
+ 	for (i = 0; i < nct6687_layout.fan_channels; i++) {
+ 		u16 rpm;
+ 
+-		if (!NCT6687_FAN_ENABLED(i))
++		if (!NCT6687_FAN_ENABLED(i) || !nct6687_channel_wanted(data, hwmon_fan, i))
+ 			continue;
+ 
+ 		rpm = nct6687_read16(data, NCT6687_REG_FAN_RPM(i));
+@@ -823,7 +878,7 @@
+ 
+ 	ctrl_mode = nct6687_read(data, NCT6687_REG_FAN_CTRL_MODE);
+ 	for (i = 0; i < NCT6687_NUM_REG_PWM; i++) {
+-		if (!NCT6687_FAN_ENABLED(i))
++		if (!NCT6687_FAN_ENABLED(i) || !nct6687_channel_wanted(data, hwmon_pwm, i))
+ 			continue;
+ 
+ 		data->pwm[i] = nct6687_read(data, NCT6687_REG_PWM(i));
+@@ -833,27 +888,19 @@
  	}
  }
  
@@ -163,7 +192,16 @@
  
  	return data;
  }
-@@ -1414,6 +1454,7 @@
+@@ -1224,7 +1271,7 @@
+ static int nct6687_read_hwmon(struct device *dev, enum hwmon_sensor_types type,
+ 			      u32 attr, int channel, long *val)
+ {
+-	struct nct6687_data *data = nct6687_update_device(dev);
++	struct nct6687_data *data = nct6687_update_channel(dev, type, channel);
+ 
+ 	switch (type) {
+ 	case hwmon_in:
+@@ -1414,6 +1461,7 @@
  	data->dev = dev;
  
  	mutex_init(&data->update_lock);
@@ -171,7 +209,7 @@
  	INIT_DELAYED_WORK(&data->fan_watchdog_work, nct6687_fan_watchdog_work);
  	platform_set_drvdata(pdev, data);
  
-@@ -1424,13 +1465,40 @@
+@@ -1424,13 +1472,40 @@
  
  	nct6687_init_device(data);
  
@@ -213,7 +251,7 @@
  	if (IS_ERR(hwmon_dev))
  		return PTR_ERR(hwmon_dev);
  
-@@ -1446,6 +1514,7 @@
+@@ -1446,6 +1521,7 @@
  	 * User space is frozen, so no sysfs write can queue it again before resume.
  	 */
  	cancel_delayed_work_sync(&data->fan_watchdog_work);
@@ -221,7 +259,7 @@
  
  	mutex_lock(&data->update_lock);
  	data->hwm_cfg = nct6687_read(data, NCT6687_HWM_CFG);
-@@ -1474,6 +1543,7 @@
+@@ -1474,6 +1550,7 @@
  	}
  
  	mutex_unlock(&data->update_lock);

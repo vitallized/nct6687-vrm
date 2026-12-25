@@ -16,24 +16,6 @@ GOLDEN = json.loads((Path(__file__).with_name("golden_vrm_decode.json")).read_te
 CASES = GOLDEN["cases"]
 
 
-@pytest.fixture(scope="session")
-def c_decode_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    out = tmp_path_factory.mktemp("vrm_decode") / "vrm_decode"
-    src = Path(__file__).with_name("vrm_decode.c")
-    subprocess.check_call(
-        [
-            "cc",
-            "-Wall",
-            "-Werror",
-            "-DNCT_VRM_DECODE_HOST",
-            "-o",
-            str(out),
-            str(src),
-        ]
-    )
-    return out
-
-
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["name"])
 def test_c_matches_golden(c_decode_bin: Path, case: dict) -> None:
     cmd = [str(c_decode_bin), case["fn"], *[str(a) for a in case["args"]]]

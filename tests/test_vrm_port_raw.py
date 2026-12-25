@@ -3,32 +3,20 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-
 
 @pytest.fixture(scope="session")
-def port_host_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    out = tmp_path_factory.mktemp("vrm_port_host") / "vrm_port_host"
-    subprocess.check_call(
-        [
-            "cc",
-            "-Wall",
-            "-Werror",
-            "-Wno-unused-function",
-            "-DNCT_VRM_MAILBOX_HOST",
-            "-DNCT_VRM_PORT_TEST",
-            "-o",
-            str(out),
-            str(ROOT / "tests" / "vrm_port_host.c"),
-            str(ROOT / "nct6687_vrm_port.c"),
-        ],
-        cwd=ROOT,
+def port_host_bin(build_c: Callable[..., Path]) -> Path:
+    return build_c(
+        "vrm_port_host",
+        "-DNCT_VRM_MAILBOX_HOST",
+        "-DNCT_VRM_PORT_TEST",
+        sources=["tests/vrm_port_host.c", "nct6687_vrm_port.c"],
     )
-    return out
 
 
 def _run(port_host_bin: Path, *args: str) -> dict[str, int]:
